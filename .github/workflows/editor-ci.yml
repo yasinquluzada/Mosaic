@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout Mosaic
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Check editor module layering
         working-directory: editor
@@ -51,7 +51,7 @@ jobs:
       VULKAN_SDK_VERSION: "1.4.309.0"
     steps:
       - name: Checkout Mosaic
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         shell: pwsh

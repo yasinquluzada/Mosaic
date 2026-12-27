@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Check the tag and extract the release notes
         env:
@@ -37,7 +37,7 @@ jobs:
       VULKAN_SDK_VERSION: "1.4.309.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         shell: pwsh
@@ -84,7 +84,7 @@ jobs:
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install toolchain, Vulkan headers, and Mesa Lavapipe
         run: |

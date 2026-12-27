@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install check tools
         run: |
@@ -60,7 +60,7 @@ jobs:
             verify_shared: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install toolchain and dependencies
         run: |
@@ -120,7 +120,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install toolchain
         run: |
@@ -144,7 +144,7 @@ jobs:
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install toolchain, Vulkan headers, and Mesa Lavapipe
         run: |
@@ -223,7 +223,7 @@ jobs:
       VULKAN_SDK_VERSION: "1.4.309.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         shell: pwsh
@@ -276,7 +276,7 @@ jobs:
       VULKAN_SDK_VERSION: "1.4.309.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         shell: pwsh
@@ -317,7 +317,7 @@ jobs:
       LLVM_MINGW_ARCHIVE: "llvm-mingw-20250402-ucrt-x86_64.zip"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         shell: pwsh
@@ -362,7 +362,7 @@ jobs:
       VULKAN_SDK_VERSION: "1.4.309.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup MSVC Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -400,7 +400,7 @@ jobs:
       VULKAN_SDK_VERSION: "1.4.309.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         shell: pwsh
@@ -446,7 +446,7 @@ jobs:
       SECONDS_PER_HARNESS: "300"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install toolchain and dependencies
         run: |
