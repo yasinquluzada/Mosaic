@@ -168,12 +168,19 @@ bool ReadValue(const u8 *d, u64 n, u64 &cur, F &out, const CodecEntityRemap *rem
     cur += 4;
     std::memcpy(&version, d + cur, 4);
     cur += 4;
-    if (version == kCodecSlotVersion && remap && remap->to_entity) {
-      out = remap->to_entity(remap->user, index);
-    } else {
-      out.index = index;
-      out.version = version;
+    if (remap && remap->to_entity) {
+      if (version == kCodecSlotVersion) {
+        out = remap->to_entity(remap->user, index);
+        return true;
+      }
+      if (index == InvalidEntity.index && version == InvalidEntity.version) {
+        out = InvalidEntity;
+        return true;
+      }
+      return false;
     }
+    out.index = index;
+    out.version = version;
     return true;
   } else if constexpr (kHasReflect<F>) {
     return ReadStruct(d, n, cur, out, remap, depth + 1u);

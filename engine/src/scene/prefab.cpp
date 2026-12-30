@@ -60,11 +60,37 @@ void RollbackEntities(mosaic::ecs::World &world, const std::vector<mosaic::ecs::
   return {};
 }
 
+[[nodiscard]] Result<u32> ParseOverrideSchemaVersion(const nlohmann::json &v,
+                                                     std::string_view component_name) {
+  if (v.is_number_unsigned()) {
+    const u64 raw = v.get<u64>();
+    if (raw > static_cast<u64>(U32_MAX)) {
+      return std::unexpected(
+          Error{ErrorCategory::ParseFailure,
+                "Component '" + std::string(component_name) + "' version exceeds u32 range"});
+    }
+    return static_cast<u32>(raw);
+  }
+  if (v.is_number_integer()) {
+    const i64 raw = v.get<i64>();
+    if (raw < 0 || raw > static_cast<i64>(U32_MAX)) {
+      return std::unexpected(
+          Error{ErrorCategory::ParseFailure, "Component '" + std::string(component_name) +
+                                                 "' version must be a non-negative u32"});
+    }
+    return static_cast<u32>(raw);
+  }
+  return std::unexpected(
+      Error{ErrorCategory::ParseFailure,
+            "Component '" + std::string(component_name) + "' version must be an integer"});
+}
+
 /* Parses per-node `"overrides"` on a nested prefab entry. Supports either an
    array of `{target_entity_name, component_name, patch}` objects or a compact
    object mapping `{component_name: patch_object}` for the nested root. */
 [[nodiscard]] Result<std::vector<PrefabOverride>> ParseNodeOverrides(const nlohmann::json &ent_json,
-                                                                     std::size_t entity_index) {
+                                                                     std::size_t entity_index,
+                                                                     const TypeRegistry &registry) {
   std::vector<PrefabOverride> out;
 
   if (ent_json.contains("overrides")) {
@@ -130,7 +156,8 @@ void RollbackEntities(mosaic::ecs::World &world, const std::vector<mosaic::ecs::
   }
 
   /* Also allow inline `"components"` on a nested prefab node to act as
-     root-level component overrides on the nested instance. */
+     root-level component overrides on the nested instance, matching
+     TypeRegistry::ReadComponent's envelope and schema-version rules. */
   if (ent_json.contains("components")) {
     const auto &comps = ent_json.at("components");
     if (!comps.is_object()) {
@@ -144,12 +171,42 @@ void RollbackEntities(mosaic::ecs::World &world, const std::vector<mosaic::ecs::
                                      "Component '" + comp_name + "' on nested prefab entity " +
                                          std::to_string(entity_index) + " must be a JSON object"});
       }
+      const serialize::ComponentTypeDesc *type = registry.Find(comp_name);
+      const bool has_only_envelope_keys =
+          std::all_of(comp_entry.items().begin(), comp_entry.items().end(),
+                      [](const auto &kv) { return kv.key() == "data" || kv.key() == "version"; });
+      const bool looks_like_data_envelope =
+          has_only_envelope_keys && comp_entry.contains("data") &&
+          (comp_entry.contains("version") || !type || type->FindField("data") == nullptr);
+      if (looks_like_data_envelope && !comp_entry.at("data").is_object()) {
+        return std::unexpected(Error{ErrorCategory::ParseFailure,
+                                     "Component override '" + comp_name +
+                                         "' on nested prefab entity " +
+                                         std::to_string(entity_index) + " must be a JSON object"});
+      }
+      const bool wrapped = looks_like_data_envelope && comp_entry.at("data").is_object();
+      const bool has_version = comp_entry.contains("version") &&
+                               (wrapped || !type || type->FindField("version") == nullptr);
+      if (has_version) {
+        Result<u32> version = ParseOverrideSchemaVersion(comp_entry.at("version"), comp_name);
+        MOSAIC_TRY(version);
+        if (type && *version > type->schema_version) {
+          return std::unexpected(Error{ErrorCategory::UnsupportedFormat,
+                                       "Unsupported future schema version v" +
+                                           std::to_string(*version) + " for component '" +
+                                           comp_name + "' (supported max: v" +
+                                           std::to_string(type->schema_version) + ")"});
+        }
+      }
+
       nlohmann::json patch;
-      if (comp_entry.contains("data")) {
+      if (wrapped) {
         patch = comp_entry.at("data");
       } else {
         patch = comp_entry;
-        patch.erase("version");
+        if (has_version) {
+          patch.erase("version");
+        }
       }
       if (!patch.is_object()) {
         return std::unexpected(Error{ErrorCategory::ParseFailure,
@@ -168,29 +225,54 @@ void RollbackEntities(mosaic::ecs::World &world, const std::vector<mosaic::ecs::
   return out;
 }
 
-void CollectSubtreeDeterministic(const mosaic::ecs::World &world, mosaic::ecs::Entity current,
+void CollectSubtreeDeterministic(const mosaic::ecs::World &world, mosaic::ecs::Entity root,
                                  std::unordered_set<u64> &visited,
                                  std::vector<mosaic::ecs::Entity> &out) {
-  if (!world.IsValid(current)) {
+  if (!world.IsValid(root)) {
     return;
   }
-  const u64 key = EntityKey(current);
-  if (!visited.insert(key).second) {
+  const std::size_t max_steps = static_cast<std::size_t>(world.EntityCount());
+  if (max_steps == 0u) {
     return;
   }
-  out.push_back(current);
 
-  const auto *hi = world.TryGet<mosaic::ecs::HierarchyComponent>(current);
-  if (!hi) {
-    return;
-  }
-  mosaic::ecs::Entity child = hi->first_child;
-  while (child.IsValid() && world.IsValid(child)) {
-    const auto *child_hi = world.TryGet<mosaic::ecs::HierarchyComponent>(child);
-    const mosaic::ecs::Entity next_sib =
-        child_hi ? child_hi->next_sibling : mosaic::ecs::InvalidEntity;
-    CollectSubtreeDeterministic(world, child, visited, out);
-    child = next_sib;
+  std::vector<mosaic::ecs::Entity> stack;
+  stack.push_back(root);
+  std::vector<mosaic::ecs::Entity> children;
+  std::unordered_set<u64> sibling_visited;
+  std::size_t steps = 0u;
+
+  while (!stack.empty() && steps < max_steps) {
+    const mosaic::ecs::Entity current = stack.back();
+    stack.pop_back();
+    if (!world.IsValid(current)) {
+      continue;
+    }
+    if (!visited.insert(EntityKey(current)).second) {
+      continue;
+    }
+    ++steps;
+    out.push_back(current);
+
+    const auto *hi = world.TryGet<mosaic::ecs::HierarchyComponent>(current);
+    if (!hi || !hi->first_child.IsValid()) {
+      continue;
+    }
+
+    children.clear();
+    sibling_visited.clear();
+    mosaic::ecs::Entity child = hi->first_child;
+    while (child.IsValid() && world.IsValid(child) && children.size() < max_steps) {
+      if (!sibling_visited.insert(EntityKey(child)).second) {
+        break;
+      }
+      children.push_back(child);
+      const auto *child_hi = world.TryGet<mosaic::ecs::HierarchyComponent>(child);
+      child = child_hi ? child_hi->next_sibling : mosaic::ecs::InvalidEntity;
+    }
+    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+      stack.push_back(*it);
+    }
   }
 }
 
@@ -351,7 +433,8 @@ InstantiatePrefabRecursive(InstantiationContext &ctx, std::string_view prefab_id
       }
       const std::string child_prefab_id = ent_json.at("prefab").get<std::string>();
 
-      Result<std::vector<PrefabOverride>> node_overrides = ParseNodeOverrides(ent_json, i);
+      Result<std::vector<PrefabOverride>> node_overrides =
+          ParseNodeOverrides(ent_json, i, ctx.registry);
       if (!node_overrides) {
         return std::unexpected(std::move(node_overrides.error()));
       }

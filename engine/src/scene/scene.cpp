@@ -42,8 +42,14 @@ Result<SceneLoadResult> InstantiateScene(mosaic::ecs::World &world, JsonView sce
 
   if (const auto it = scene_json.find("schema_version");
       it != scene_json.end() && *it != kSceneDocumentVersion) {
+    std::string snippet = it->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    constexpr std::size_t kMaxSnippetBytes = 128u;
+    if (snippet.size() > kMaxSnippetBytes) {
+      snippet.resize(kMaxSnippetBytes);
+      snippet += "...";
+    }
     return std::unexpected(
-        Error{ErrorCategory::UnsupportedFormat, "Unsupported scene schema_version " + it->dump()});
+        Error{ErrorCategory::UnsupportedFormat, "Unsupported scene schema_version " + snippet});
   }
 
   SceneLoadResult result{};

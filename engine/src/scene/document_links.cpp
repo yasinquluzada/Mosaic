@@ -12,6 +12,16 @@ using mosaic::detail::JsonAccess;
 
 namespace {
 
+[[nodiscard]] std::string SafeJsonSnippet(const nlohmann::json &value) {
+  std::string out = value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  constexpr std::size_t kMaxSnippetBytes = 128u;
+  if (out.size() > kMaxSnippetBytes) {
+    out.resize(kMaxSnippetBytes);
+    out += "...";
+  }
+  return out;
+}
+
 [[nodiscard]] Result<ecs::Entity>
 Resolve(const nlohmann::json &target, const DocumentEntities &document, const std::string &what) {
   if (target.is_number_integer()) {
@@ -20,14 +30,14 @@ Resolve(const nlohmann::json &target, const DocumentEntities &document, const st
     if (index < document.entities.size())
       return document.entities[static_cast<size_t>(index)];
     return std::unexpected(Error{ErrorCategory::InvalidArgument,
-                                 what + " index " + target.dump() + " is out of range"});
+                                 what + " index " + SafeJsonSnippet(target) + " is out of range"});
   }
   if (target.is_string()) {
     const auto it = document.names.find(target.get_ref<const std::string &>());
     if (it != document.names.end())
       return document.entities[it->second];
-    return std::unexpected(
-        Error{ErrorCategory::InvalidArgument, what + " names an unknown entity " + target.dump()});
+    return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                 what + " names an unknown entity " + SafeJsonSnippet(target)});
   }
   return std::unexpected(Error{ErrorCategory::ParseFailure,
                                what + " must be null, an entity index, or an entity name"});

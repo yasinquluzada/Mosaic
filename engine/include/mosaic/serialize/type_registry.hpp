@@ -60,6 +60,11 @@ public:
   /// module: their callbacks live in its code.
   MOSAIC_SERIALIZE_API void UnregisterModule(u16 module_id);
 
+  /// Drops every type descriptor matching `pred` (for example, callbacks residing inside a library
+  /// image about to unload).
+  MOSAIC_SERIALIZE_API void UnregisterTypesIf(bool (*pred)(const ComponentTypeDesc &, void *),
+                                              void *user);
+
   [[nodiscard]] MOSAIC_SERIALIZE_API const ComponentTypeDesc *
   /// Descriptor of a component by stable name, or null.
   Find(std::string_view stable_name) const noexcept;

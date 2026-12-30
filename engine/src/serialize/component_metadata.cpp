@@ -399,6 +399,39 @@ u32 LoadComponentsFromBlob(ecs::World &world, const ComponentTypeDesc &desc,
     varblob = blob.data() + at;
   }
 
+  const u64 max_decoded_bytes =
+      std::min<u64>(512u * 1024u * 1024u, std::max<u64>(1u * 1024u * 1024u, blob.size() * 8u));
+  u64 decoded_bytes = 0u;
+  const auto charge_bytes = [&](u64 bytes) noexcept -> bool {
+    if (bytes > max_decoded_bytes - decoded_bytes)
+      return false;
+    decoded_bytes += bytes;
+    return true;
+  };
+
+  /* Reject duplicate field hashes or overlapping non-zero stored offsets. */
+  {
+    std::unordered_set<u64> seen_hashes;
+    seen_hashes.reserve(fields.size());
+    std::vector<std::pair<u64, u64>> occupied_ranges;
+    occupied_ranges.reserve(fields.size());
+    for (const BlobField &bf : fields) {
+      if (!seen_hashes.insert(bf.name_hash).second)
+        return 0;
+      if (bf.stored_size == 0u)
+        continue;
+      const u64 start = bf.offset;
+      const u64 end = start + bf.stored_size;
+      if (end > hdr.stride)
+        return 0;
+      for (const auto &[s, e] : occupied_ranges) {
+        if (start < e && s < end)
+          return 0;
+      }
+      occupied_ranges.emplace_back(start, end);
+    }
+  }
+
   /* Use precomputed field_map for O(1) lookup (fallback local map only if caller
      passed an unregistered manual ComponentTypeDesc with an unbuilt field_map). */
   std::unordered_map<u64, std::size_t> fallback_field_map;
@@ -457,8 +490,14 @@ u32 LoadComponentsFromBlob(ecs::World &world, const ComponentTypeDesc &desc,
         if (off && off < strtbl_size) {
           const char *start = strtbl + off;
           const void *nul = std::memchr(start, '\0', strtbl_size - off);
-          if (nul)
-            decoded.assign(start, static_cast<const char *>(nul));
+          if (nul) {
+            const u64 len = static_cast<u64>(static_cast<const char *>(nul) - start);
+            if (!charge_bytes(len)) {
+              record_ok = false;
+              break;
+            }
+            decoded.assign(start, static_cast<std::size_t>(len));
+          }
         }
         *s = std::move(decoded);
         break;
@@ -495,6 +534,10 @@ u32 LoadComponentsFromBlob(ecs::World &world, const ComponentTypeDesc &desc,
         u32 len = 0;
         std::memcpy(&len, varblob + var_off, 4);
         if (len > varblob_size - var_off - 4u) {
+          record_ok = false;
+          break;
+        }
+        if (!charge_bytes(len)) {
           record_ok = false;
           break;
         }

@@ -346,4 +346,239 @@ TEST_SUITE("ScenePrefab") {
     CHECK(world.IsValid(sentinel));
   }
 
+  TEST_CASE("Scene rejects 1e300 transform.local_matrix without float-cast-overflow UB") {
+    mosaic::serialize::TypeRegistry registry;
+    mosaic::JsonValue doc = Json(R"json({
+      "schema_version": 1,
+      "entities": [{
+        "parent": null,
+        "components": {
+          "transform": {
+            "version": 1,
+            "data": {
+              "local_matrix": [1e300,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
+            }
+          }
+        }
+      }]
+    })json");
+
+    mosaic::ecs::World world;
+    const auto res = mosaic::scene::InstantiateScene(world, doc.View(), registry);
+    CHECK_FALSE(res.has_value());
+    CHECK(res.error().category == mosaic::ErrorCategory::ParseFailure);
+    CHECK(world.EntityCount() == 0u);
+  }
+
+  TEST_CASE("Scene and document links handle invalid UTF-8 error values without aborting") {
+    mosaic::serialize::TypeRegistry registry;
+    std::string bad_utf8(200u, 'x');
+    bad_utf8[0] = static_cast<char>(0xFF);
+    bad_utf8[1] = static_cast<char>(0xFE);
+
+    /* Invalid UTF-8 in schema_version error snippet. */
+    {
+      mosaic::JsonValue doc = mosaic::JsonValue::Object();
+      REQUIRE(doc.Set("schema_version", mosaic::JsonValue(std::string_view(bad_utf8))).has_value());
+      mosaic::ecs::World world;
+      const auto res = mosaic::scene::InstantiateScene(world, doc.View(), registry);
+      REQUIRE_FALSE(res.has_value());
+      CHECK(res.error().category == mosaic::ErrorCategory::UnsupportedFormat);
+      CHECK(res.error().message.size() <= 200u);
+    }
+
+    /* Invalid UTF-8 in unknown parent entity name error snippet. */
+    {
+      mosaic::JsonValue doc = mosaic::JsonValue::Object();
+      REQUIRE(doc.Set("schema_version", mosaic::JsonValue(u64{1u})).has_value());
+      mosaic::JsonValue entities = mosaic::JsonValue::Array();
+      mosaic::JsonValue ent = mosaic::JsonValue::Object();
+      REQUIRE(ent.Set("parent", mosaic::JsonValue(std::string_view(bad_utf8))).has_value());
+      REQUIRE(entities.Push(std::move(ent)).has_value());
+      REQUIRE(doc.Set("entities", std::move(entities)).has_value());
+
+      mosaic::ecs::World world;
+      const auto res = mosaic::scene::InstantiateScene(world, doc.View(), registry);
+      REQUIRE_FALSE(res.has_value());
+      CHECK(res.error().category == mosaic::ErrorCategory::InvalidArgument);
+      CHECK(res.error().message.size() <= 220u);
+    }
+  }
+
+  TEST_CASE("CreatePrefabFromSubtree handles deep chains and cyclic sibling lists iteratively") {
+    mosaic::serialize::TypeRegistry registry;
+
+    /* 1) Cyclic next_sibling list must terminate and emit each entity once. */
+    {
+      mosaic::ecs::World world;
+      const mosaic::ecs::Entity root = world.Create();
+      const mosaic::ecs::Entity c1 = world.Create();
+      const mosaic::ecs::Entity c2 = world.Create();
+      REQUIRE(mosaic::world::TrySetParent(world, c1, root));
+      REQUIRE(mosaic::world::TrySetParent(world, c2, root));
+      /* Corrupt sibling list into a cycle: c2 -> c1 -> c2. */
+      world.Get<mosaic::ecs::HierarchyComponent>(c1).next_sibling = c2;
+      world.Get<mosaic::ecs::HierarchyComponent>(c2).next_sibling = c1;
+
+      const auto asset = mosaic::scene::CreatePrefabFromSubtree(world, root, "cyclic", registry);
+      REQUIRE(asset.has_value());
+      const auto entities = asset->document.Find("entities");
+      REQUIRE(entities.has_value());
+      CHECK(entities->Size() == 3u);
+    }
+
+    /* 2) Deep linear hierarchy (2000 levels) completes without stack overflow. */
+    {
+      mosaic::ecs::World world;
+      const mosaic::ecs::Entity root = world.Create();
+      mosaic::ecs::Entity prev = root;
+      for (u32 i = 0u; i < 2000u; ++i) {
+        const mosaic::ecs::Entity next = world.Create();
+        REQUIRE(mosaic::world::TrySetParent(world, next, prev));
+        prev = next;
+      }
+
+      const auto asset = mosaic::scene::CreatePrefabFromSubtree(world, root, "deep", registry);
+      REQUIRE(asset.has_value());
+      const auto entities = asset->document.Find("entities");
+      REQUIRE(entities.has_value());
+      CHECK(entities->Size() == 2001u);
+    }
+  }
+
+  TEST_CASE("Nested prefab inline component overrides preserve real data/version fields and reject "
+            "future schema versions") {
+    struct EnvelopeFieldComponent {
+      std::string data = "default";
+      i32 version = 1;
+      i32 extra = 0;
+    };
+    /* Use ReflectedStatsComponent for future-version rejection and a local reflected type?
+       Register a custom descriptor with fields named "data" and "version". */
+    mosaic::serialize::TypeRegistry registry;
+    mosaic::serialize::ComponentTypeDesc desc{};
+    desc.stable_name = "test.envelope_fields";
+    desc.display_name = "EnvelopeFields";
+    desc.group = "Tests";
+    desc.type_id = mosaic::ecs::ComponentIdFor<EnvelopeFieldComponent>();
+    desc.size = sizeof(EnvelopeFieldComponent);
+    desc.align = alignof(EnvelopeFieldComponent);
+    desc.schema_version = 1u;
+    desc.fields.push_back(mosaic::serialize::ComponentFieldDesc{
+        .name = "data",
+        .name_hash = mosaic::serialize::ComponentNameHash("data"),
+        .type = mosaic::serialize::ComponentFieldType::String,
+        .offset = static_cast<u32>(offsetof(EnvelopeFieldComponent, data)),
+        .size = sizeof(std::string),
+    });
+    desc.fields.push_back(mosaic::serialize::ComponentFieldDesc{
+        .name = "version",
+        .name_hash = mosaic::serialize::ComponentNameHash("version"),
+        .type = mosaic::serialize::ComponentFieldType::I32,
+        .offset = static_cast<u32>(offsetof(EnvelopeFieldComponent, version)),
+        .size = sizeof(i32),
+    });
+    desc.fields.push_back(mosaic::serialize::ComponentFieldDesc{
+        .name = "extra",
+        .name_hash = mosaic::serialize::ComponentNameHash("extra"),
+        .type = mosaic::serialize::ComponentFieldType::I32,
+        .offset = static_cast<u32>(offsetof(EnvelopeFieldComponent, extra)),
+        .size = sizeof(i32),
+    });
+    desc.read_json = [](mosaic::ecs::World &w, mosaic::ecs::Entity e,
+                        mosaic::JsonView v) -> mosaic::VoidResult {
+      auto &c = w.Has<EnvelopeFieldComponent>(e) ? w.Get<EnvelopeFieldComponent>(e)
+                                                 : w.Add<EnvelopeFieldComponent>(e);
+      if (const auto d = v.Find("data")) {
+        auto s = d->AsString();
+        MOSAIC_TRY(s);
+        c.data = std::string(*s);
+      }
+      if (const auto ver = v.Find("version")) {
+        auto iv = ver->AsI64();
+        MOSAIC_TRY(iv);
+        c.version = static_cast<i32>(*iv);
+      }
+      if (const auto ex = v.Find("extra")) {
+        auto iv = ex->AsI64();
+        MOSAIC_TRY(iv);
+        c.extra = static_cast<i32>(*iv);
+      }
+      return {};
+    };
+    REQUIRE(registry.Register(std::move(desc)).has_value());
+    REQUIRE(registry.Register<ReflectedStatsComponent>("reflected_stats", "Stats", "Tests")
+                .has_value());
+
+    mosaic::scene::PrefabRegistry prefabs;
+    REQUIRE(prefabs
+                .RegisterPrefab("child_env", Json(R"json({
+                  "schema_version": 1,
+                  "entities": [{
+                    "parent": null,
+                    "components": {
+                      "test.envelope_fields": {
+                        "version": 1,
+                        "data": {"data": "base", "version": 7, "extra": 3}
+                      }
+                    }
+                  }]
+                })json"))
+                .has_value());
+
+    /* Inline bare override with real "data" (string) and "version" (int) fields + "extra". */
+    REQUIRE(prefabs
+                .RegisterPrefab("parent_env", Json(R"json({
+                  "schema_version": 1,
+                  "entities": [{
+                    "parent": null,
+                    "prefab": "child_env",
+                    "components": {
+                      "test.envelope_fields": {
+                        "data": "overridden",
+                        "version": 42,
+                        "extra": 9
+                      }
+                    }
+                  }]
+                })json"))
+                .has_value());
+
+    {
+      mosaic::ecs::World world;
+      const auto inst = mosaic::scene::InstantiatePrefab(world, "parent_env", prefabs, registry);
+      REQUIRE(inst.has_value());
+      const auto *c = world.TryGet<EnvelopeFieldComponent>(inst->root);
+      REQUIRE(c != nullptr);
+      CHECK(c->data == "overridden");
+      CHECK(c->version == 42);
+      CHECK(c->extra == 9);
+    }
+
+    /* Unsupported future schema version in nested prefab inline override must be rejected. */
+    REQUIRE(prefabs
+                .RegisterPrefab("parent_future_ver", Json(R"json({
+                  "schema_version": 1,
+                  "entities": [{
+                    "parent": null,
+                    "prefab": "child_env",
+                    "components": {
+                      "reflected_stats": {
+                        "version": 99,
+                        "data": {"health": 50}
+                      }
+                    }
+                  }]
+                })json"))
+                .has_value());
+
+    {
+      mosaic::ecs::World world;
+      const auto inst =
+          mosaic::scene::InstantiatePrefab(world, "parent_future_ver", prefabs, registry);
+      REQUIRE_FALSE(inst.has_value());
+      CHECK(inst.error().category == mosaic::ErrorCategory::UnsupportedFormat);
+    }
+  }
+
 } /* TEST_SUITE("ScenePrefab") */

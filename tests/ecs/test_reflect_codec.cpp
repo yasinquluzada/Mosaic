@@ -136,7 +136,7 @@ TEST_CASE("codec remaps Entity fields through the slot marker") {
   CHECK(out.members[2] == Ent(109, 7));
 }
 
-TEST_CASE("codec passes legacy raw Entity values through unchanged") {
+TEST_CASE("codec preserves raw Entity values without remap and rejects them under active remap") {
   using mosaic::ecs::Entity;
 
   Squad squad;
@@ -147,15 +147,24 @@ TEST_CASE("codec passes legacy raw Entity values through unchanged") {
   std::vector<u8> buf;
   codec::WriteStruct(buf, squad);
 
-  /* Read WITH a remap active - raw values must not be misread as slots. */
-  codec::CodecEntityRemap rremap = {};
-  rremap.to_entity = [](const void *, u32) -> Entity { return Ent(999, 9); };
-  Squad out;
-  u64 cur = 0;
-  REQUIRE(codec::ReadStruct(buf.data(), buf.size(), cur, out, &rremap));
-  CHECK(out.leader == Ent(5, 2));
-  REQUIRE(out.members.size() == 1);
-  CHECK(out.members[0] == Ent(7, 1));
+  /* Reading without a remap preserves raw {index, version} handles. */
+  {
+    Squad out;
+    u64 cur = 0;
+    REQUIRE(codec::ReadStruct(buf.data(), buf.size(), cur, out, nullptr));
+    CHECK(out.leader == Ent(5, 2));
+    REQUIRE(out.members.size() == 1);
+    CHECK(out.members[0] == Ent(7, 1));
+  }
+
+  /* Reading WITH a remap active must reject unremapped raw {index, version} handles. */
+  {
+    codec::CodecEntityRemap rremap = {};
+    rremap.to_entity = [](const void *, u32) -> Entity { return Ent(999, 9); };
+    Squad out;
+    u64 cur = 0;
+    CHECK_FALSE(codec::ReadStruct(buf.data(), buf.size(), cur, out, &rremap));
+  }
 }
 
 TEST_CASE("codec rejects a truncated buffer") {
@@ -199,4 +208,47 @@ TEST_CASE("codec rejects payloads exceeding recursion depth cap") {
   Inventory inv;
   cur = 0u;
   CHECK_FALSE(codec::ReadStruct(buf.data(), buf.size(), cur, inv, nullptr, codec::kMaxDepth));
+}
+
+TEST_CASE("codec rejects forged raw Entity handles when remap->to_entity is active") {
+  const auto remap_fn = [](const void *, u32 slot) -> mosaic::ecs::Entity {
+    return slot == 0u ? mosaic::ecs::Entity{42u, 3u} : mosaic::ecs::InvalidEntity;
+  };
+  const codec::CodecEntityRemap remap{
+      .to_slot = nullptr,
+      .to_entity = remap_fn,
+      .user = nullptr,
+  };
+
+  /* Valid remapped slot (version == kCodecSlotVersion) succeeds. */
+  {
+    std::vector<u8> buf;
+    codec::PutU32(buf, 0u);
+    codec::PutU32(buf, codec::kCodecSlotVersion);
+    mosaic::ecs::Entity out{};
+    u64 cur = 0u;
+    REQUIRE(codec::ReadValue(buf.data(), buf.size(), cur, out, &remap));
+    CHECK(out == mosaic::ecs::Entity{42u, 3u});
+  }
+
+  /* Exact InvalidEntity {U32_MAX, 0} succeeds and decodes to InvalidEntity. */
+  {
+    std::vector<u8> buf;
+    codec::PutU32(buf, mosaic::ecs::InvalidEntity.index);
+    codec::PutU32(buf, mosaic::ecs::InvalidEntity.version);
+    mosaic::ecs::Entity out{9u, 9u};
+    u64 cur = 0u;
+    REQUIRE(codec::ReadValue(buf.data(), buf.size(), cur, out, &remap));
+    CHECK(out == mosaic::ecs::InvalidEntity);
+  }
+
+  /* Forged raw {index, version} handle with non-slot version must be rejected. */
+  {
+    std::vector<u8> buf;
+    codec::PutU32(buf, 7u);
+    codec::PutU32(buf, 1u);
+    mosaic::ecs::Entity out{};
+    u64 cur = 0u;
+    CHECK_FALSE(codec::ReadValue(buf.data(), buf.size(), cur, out, &remap));
+  }
 }

@@ -1004,3 +1004,220 @@ TEST_CASE("WorldSerializer: forces NUL termination on corrupt NameComponent blob
   CHECK(nm.name[NameComponent::MAX_NAME - 1u] == '\0');
   CHECK(nm.Get().size() == NameComponent::MAX_NAME - 1u);
 }
+
+namespace {
+
+struct AliasedTextComponent {
+  std::string text;
+};
+
+struct FloatNarrowComponent {
+  f32 scalar = 0.0f;
+  glm::vec3 vec{0.0f, 0.0f, 0.0f};
+};
+
+} /* namespace */
+
+REFLECT_COMPONENT(AliasedTextComponent, text)
+REFLECT_COMPONENT(FloatNarrowComponent, scalar, vec)
+
+TEST_CASE("WorldSerializer and LoadComponentsFromBlob reject aliased-string OOM amplification") {
+  /* Build a small world with 1 entity having a 32 KiB string, then craft a
+     blob with 500 entities all aliasing the same single 32 KiB string in strtbl.
+     Total blob size is ~36 KiB (budget = max(1 MiB, blob*8) = 1 MiB), while
+     decoded strings would require ~16 MiB -> must be rejected cleanly. */
+  mosaic::serialize::TypeRegistry registry;
+  REQUIRE(registry.Register<AliasedTextComponent>("test.aliased_text", "AliasedText", "Test")
+              .has_value());
+
+  const std::string payload(32u * 1024u, 'X');
+  constexpr u32 kRecordCount = 500u;
+
+  /* 1) Crafted MOSW world blob with aliased strtbl offset. */
+  {
+    std::vector<u8> body;
+    const auto put_pod = [&body](const auto &v) {
+      const auto *p = reinterpret_cast<const u8 *>(&v);
+      body.insert(body.end(), p, p + sizeof(v));
+    };
+    const std::string cname = "test.aliased_text";
+    put_pod(static_cast<u32>(cname.size()));
+    body.insert(body.end(), cname.begin(), cname.end());
+    put_pod(u32{1u}); /* schema_version */
+    put_pod(u64{0u}); /* schema_hash */
+    put_pod(u32{4u}); /* stride */
+    put_pod(u32{1u}); /* field_count */
+
+    const std::string fname = "text";
+    put_pod(mosaic::serialize::ComponentNameHash(fname));
+    put_pod(static_cast<u32>(fname.size()));
+    body.insert(body.end(), fname.begin(), fname.end());
+    put_pod(static_cast<u8>(mosaic::serialize::ComponentFieldType::String));
+    put_pod(u16{4u}); /* stored_size */
+    put_pod(u32{0u}); /* offset */
+
+    std::string strtbl;
+    strtbl.push_back('\0');
+    strtbl.append(payload);
+    strtbl.push_back('\0');
+    put_pod(static_cast<u32>(strtbl.size()));
+    body.insert(body.end(), strtbl.begin(), strtbl.end());
+
+    put_pod(kRecordCount);
+    for (u32 i = 0u; i < kRecordCount; ++i) {
+      put_pod(i); /* owner slot */
+    }
+    for (u32 i = 0u; i < kRecordCount; ++i) {
+      put_pod(u32{1u}); /* all records alias strtbl offset 1 */
+    }
+    put_pod(u32{0u}); /* varblob_size */
+    put_pod(u32{0u}); /* relation_chunk_count */
+
+    std::vector<u8> blob;
+    const auto put_hdr = [&blob](const auto &v) {
+      const auto *p = reinterpret_cast<const u8 *>(&v);
+      blob.insert(blob.end(), p, p + sizeof(v));
+    };
+    put_hdr(u32{0x57534F4Du}); /* MOSW */
+    put_hdr(u32{2u});          /* format_version */
+    put_hdr(kRecordCount);
+    put_hdr(u32{1u}); /* component_chunk_count */
+    put_hdr(mosaic::base::Fnv1a64Bytes(body.data(), body.size()));
+    blob.insert(blob.end(), body.begin(), body.end());
+
+    World dst;
+    const auto res = mosaic::serialize::LoadWorldFromBlob(dst, registry, blob);
+    CHECK_FALSE(res.has_value());
+    CHECK(dst.EntityCount() == 0u);
+  }
+
+  /* 2) Crafted LoadComponentsFromBlob with aliased strtbl offset. */
+  {
+    World dst;
+    std::vector<Entity> owners;
+    owners.reserve(kRecordCount);
+    for (u32 i = 0u; i < kRecordCount; ++i) {
+      owners.push_back(dst.Create());
+    }
+    const auto desc = mosaic::serialize::DescribeComponent<AliasedTextComponent>(
+        "test.aliased_text", "A", "T", 0u);
+
+    std::vector<u8> blob;
+    const auto put = [&blob](const auto &v) {
+      const auto *p = reinterpret_cast<const u8 *>(&v);
+      blob.insert(blob.end(), p, p + sizeof(v));
+    };
+    put(u32{2u}); /* version */
+    put(u32{1u}); /* field_count */
+    put(kRecordCount);
+    put(u32{4u}); /* stride */
+    put(desc.schema_hash);
+
+    /* BlobField */
+    put(mosaic::serialize::ComponentNameHash("text"));
+    put(static_cast<u8>(mosaic::serialize::ComponentFieldType::String));
+    put(u8{0u});
+    put(u16{4u});
+    put(u32{0u});
+
+    std::string strtbl;
+    strtbl.push_back('\0');
+    strtbl.append(payload);
+    strtbl.push_back('\0');
+    put(static_cast<u32>(strtbl.size()));
+    blob.insert(blob.end(), strtbl.begin(), strtbl.end());
+
+    for (const Entity e : owners) {
+      put(e);
+    }
+    for (u32 i = 0u; i < kRecordCount; ++i) {
+      put(u32{1u});
+    }
+    put(u32{0u}); /* varblob_size */
+
+    const u32 applied = mosaic::serialize::LoadComponentsFromBlob(dst, desc, blob);
+    CHECK(applied < kRecordCount);
+  }
+}
+
+TEST_CASE("LoadWorldFromBlob rejects duplicate field metadata and out-of-range f32 migrations") {
+  /* Duplicate field name / offset in MOSW chunk must be rejected. */
+  {
+    mosaic::serialize::TypeRegistry registry;
+    REQUIRE(registry.Register<FloatNarrowComponent>("test.float_narrow", "FloatNarrow", "Test")
+                .has_value());
+
+    std::vector<u8> body;
+    const auto put_pod = [&body](const auto &v) {
+      const auto *p = reinterpret_cast<const u8 *>(&v);
+      body.insert(body.end(), p, p + sizeof(v));
+    };
+    const std::string cname = "test.float_narrow";
+    put_pod(static_cast<u32>(cname.size()));
+    body.insert(body.end(), cname.begin(), cname.end());
+    put_pod(u32{1u}); /* schema_version */
+    put_pod(u64{0u}); /* schema_hash */
+    put_pod(u32{8u}); /* stride */
+    put_pod(u32{2u}); /* field_count: two fields with duplicate name/offset */
+
+    const std::string fname = "scalar";
+    for (u32 i = 0u; i < 2u; ++i) {
+      put_pod(mosaic::serialize::ComponentNameHash(fname));
+      put_pod(static_cast<u32>(fname.size()));
+      body.insert(body.end(), fname.begin(), fname.end());
+      put_pod(static_cast<u8>(mosaic::serialize::ComponentFieldType::F32));
+      put_pod(u16{4u});
+      put_pod(u32{0u});
+    }
+    put_pod(u32{1u}); /* strtbl_size */
+    body.push_back(0u);
+    put_pod(u32{0u}); /* record_count */
+    put_pod(u32{0u}); /* varblob_size */
+    put_pod(u32{0u}); /* relation_chunk_count */
+
+    std::vector<u8> blob;
+    const auto put_hdr = [&blob](const auto &v) {
+      const auto *p = reinterpret_cast<const u8 *>(&v);
+      blob.insert(blob.end(), p, p + sizeof(v));
+    };
+    put_hdr(u32{0x57534F4Du});
+    put_hdr(u32{2u});
+    put_hdr(u32{0u});
+    put_hdr(u32{1u});
+    put_hdr(mosaic::base::Fnv1a64Bytes(body.data(), body.size()));
+    blob.insert(blob.end(), body.begin(), body.end());
+
+    World dst;
+    CHECK_FALSE(mosaic::serialize::LoadWorldFromBlob(dst, registry, blob).has_value());
+  }
+
+  /* Migrated JSON containing 1e300 for f32 / vec3 fields must fail cleanly without UB. */
+  {
+    mosaic::serialize::TypeRegistry v1_reg;
+    REQUIRE(v1_reg.Register<FloatNarrowComponent>("test.float_narrow", "FloatNarrow", "Test")
+                .has_value());
+
+    World src;
+    const Entity e = src.Create();
+    src.Add<FloatNarrowComponent>(e).scalar = 1.0f;
+
+    std::vector<u8> blob;
+    mosaic::serialize::SaveWorldToBlob(src, v1_reg, blob);
+
+    mosaic::serialize::TypeRegistry v2_reg;
+    auto desc = mosaic::serialize::DescribeComponent<FloatNarrowComponent>(
+        "test.float_narrow", "FloatNarrow", "Test", 0u);
+    desc.schema_version = 2u;
+    REQUIRE(v2_reg.Register(std::move(desc)).has_value());
+    REQUIRE(v2_reg
+                .RegisterMigrator("test.float_narrow", 1u, 2u,
+                                  [](mosaic::JsonValue &j) -> mosaic::VoidResult {
+                                    return j.Set("scalar", mosaic::JsonValue(1e300));
+                                  })
+                .has_value());
+
+    World dst;
+    CHECK_FALSE(mosaic::serialize::LoadWorldFromBlob(dst, v2_reg, blob).has_value());
+    CHECK(dst.EntityCount() == 0u);
+  }
+}

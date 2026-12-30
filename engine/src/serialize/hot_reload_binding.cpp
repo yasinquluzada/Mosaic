@@ -21,6 +21,45 @@ namespace mosaic::serialize {
 
 namespace {
 
+[[nodiscard]] bool TypeHasCodeInLibrary(const ComponentTypeDesc &desc, void *image) {
+  const auto in_lib = [image](const void *ptr) {
+    return ptr != nullptr && platform::AddressInLibrary(image, ptr);
+  };
+  if (in_lib(reinterpret_cast<const void *>(desc.add)) ||
+      in_lib(reinterpret_cast<const void *>(desc.get)) ||
+      in_lib(reinterpret_cast<const void *>(desc.has)) ||
+      in_lib(reinterpret_cast<const void *>(desc.remove)) ||
+      in_lib(reinterpret_cast<const void *>(desc.get_const)) ||
+      in_lib(reinterpret_cast<const void *>(desc.batch_default)) ||
+      in_lib(reinterpret_cast<const void *>(desc.entities))) {
+    return true;
+  }
+  for (const ComponentFieldDesc &field : desc.fields) {
+    if (in_lib(reinterpret_cast<const void *>(field.array_write)) ||
+        in_lib(reinterpret_cast<const void *>(field.array_read)) ||
+        in_lib(reinterpret_cast<const void *>(field.enum_hash)) ||
+        in_lib(reinterpret_cast<const void *>(field.enum_from_hash)) ||
+        in_lib(reinterpret_cast<const void *>(field.default_element))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool DefaultComponentHasCodeInLibrary(const ecs::World::DefaultComponent &def,
+                                                    void *image) {
+  const auto in_lib = [image](const void *ptr) {
+    return ptr != nullptr && platform::AddressInLibrary(image, ptr);
+  };
+  return in_lib(reinterpret_cast<const void *>(def.archetype.move_construct)) ||
+         in_lib(reinterpret_cast<const void *>(def.archetype.destroy)) ||
+         in_lib(reinterpret_cast<const void *>(def.archetype.copy_construct)) ||
+         in_lib(reinterpret_cast<const void *>(def.construct_default)) ||
+         in_lib(reinterpret_cast<const void *>(def.destroy)) ||
+         in_lib(reinterpret_cast<const void *>(def.add_sparse)) ||
+         in_lib(reinterpret_cast<const void *>(def.rebind_sparse));
+}
+
 struct SavedComponent {
   std::string name;
   /* Field values; empty for tags and for types without reflected fields. */
@@ -44,13 +83,28 @@ struct Binding {
                                    "Cannot reload a module while a query is iterating"});
     }
     for (const ecs::World::StorageOwner &owner : world.StorageOwners()) {
-      if (owner.count != 0u && platform::AddressInLibrary(image, owner.code) &&
-          !types->FindById(owner.id)) {
+      if (owner.count == 0u || !platform::AddressInLibrary(image, owner.code))
+        continue;
+      const serialize::ComponentTypeDesc *type = types->FindById(owner.id);
+      if (!type) {
         return std::unexpected(
             Error{ErrorCategory::InvalidArgument,
                   std::format("Cannot reload: {} instances of component id {} are managed by the "
                               "module's code and the type is not registered in the TypeRegistry",
                               owner.count, owner.id)});
+      }
+      if (type->owner_module == module_id)
+        continue;
+      const bool has_external_rebind =
+          type->batch_default != nullptr &&
+          !platform::AddressInLibrary(image, reinterpret_cast<const void *>(type->batch_default)) &&
+          !DefaultComponentHasCodeInLibrary(type->batch_default(), image);
+      if (!has_external_rebind) {
+        return std::unexpected(
+            Error{ErrorCategory::InvalidArgument,
+                  std::format("Cannot reload: {} instances of component '{}' (id {}) are managed "
+                              "by the module's code without an external batch_default rebind",
+                              owner.count, type->stable_name, owner.id)});
       }
     }
     return {};
@@ -84,9 +138,13 @@ struct Binding {
       if (!platform::AddressInLibrary(image, owner.code))
         continue;
       const serialize::ComponentTypeDesc *type = types->FindById(owner.id);
-      if (type && type->batch_default) {
-        world.RebindComponent(type->batch_default());
-        continue;
+      if (type && type->batch_default &&
+          !platform::AddressInLibrary(image, reinterpret_cast<const void *>(type->batch_default))) {
+        const ecs::World::DefaultComponent def = type->batch_default();
+        if (!DefaultComponentHasCodeInLibrary(def, image)) {
+          world.RebindComponent(def);
+          continue;
+        }
       }
       if (owner.count != 0u) {
         LOG_WARN(logcat::LogSerialize,
@@ -100,6 +158,9 @@ struct Binding {
         image);
     runtime->UnregisterModule(module_id);
     types->UnregisterModule(module_id);
+    types->UnregisterTypesIf([](const ComponentTypeDesc &desc,
+                                void *library) { return TypeHasCodeInLibrary(desc, library); },
+                             image);
   }
 
   [[nodiscard]] VoidResult Restore() {

@@ -37,13 +37,13 @@ namespace {
             Error{ErrorCategory::ParseFailure, "Field '" + std::string(field_name) + "' element " +
                                                    std::to_string(idx) + " must be a number"});
       }
-      const f32 v = j[idx].get<f32>();
-      if (!std::isfinite(v)) {
-        return std::unexpected(
-            Error{ErrorCategory::ParseFailure, "Field '" + std::string(field_name) + "' element " +
-                                                   std::to_string(idx) + " must be finite"});
+      const f64 d = j[idx].get<f64>();
+      if (!std::isfinite(d) || std::abs(d) > static_cast<f64>(std::numeric_limits<f32>::max())) {
+        return std::unexpected(Error{ErrorCategory::ParseFailure,
+                                     "Field '" + std::string(field_name) + "' element " +
+                                         std::to_string(idx) + " must be finite and fit in f32"});
       }
-      out[static_cast<glm::length_t>(col)][static_cast<glm::length_t>(row)] = v;
+      out[static_cast<glm::length_t>(col)][static_cast<glm::length_t>(row)] = static_cast<f32>(d);
     }
   }
   return {};
@@ -253,6 +253,14 @@ void TypeRegistry::UnregisterModule(u16 module_id) {
   std::erase_if(relations_,
                 [module_id](const RelationTypeDesc &rel) { return rel.owner_module == module_id; });
   migrators_.UnregisterModule(module_id);
+}
+
+void TypeRegistry::UnregisterTypesIf(bool (*pred)(const ComponentTypeDesc &, void *), void *user) {
+  if (!pred)
+    return;
+  std::erase_if(types_, [pred, user](const std::unique_ptr<ComponentTypeDesc> &type) {
+    return type && pred(*type, user);
+  });
 }
 
 const ComponentTypeDesc *TypeRegistry::Find(std::string_view stable_name) const noexcept {

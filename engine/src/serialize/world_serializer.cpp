@@ -241,20 +241,49 @@ ecs::Entity LoadSlotToEntity(const void *user, u32 slot) {
   return (*ctx->slot_to_entity)[slot];
 }
 
-[[nodiscard]] std::string ReadInternedString(const char *strtbl, u32 strtbl_size, u32 off) {
+struct DecodedByteBudget {
+  u64 used = 0u;
+  u64 limit = 0u;
+
+  [[nodiscard]] bool Charge(u64 bytes) noexcept {
+    if (bytes > limit - used)
+      return false;
+    used += bytes;
+    return true;
+  }
+};
+
+[[nodiscard]] bool ReadInternedString(const char *strtbl, u32 strtbl_size, u32 off,
+                                      DecodedByteBudget &budget, std::string &out) {
+  out.clear();
   if (off == 0u || off >= strtbl_size || !strtbl)
-    return {};
+    return true;
   const char *start = strtbl + off;
   const void *nul = std::memchr(start, '\0', strtbl_size - off);
   if (!nul)
-    return {};
-  return std::string(start, static_cast<const char *>(nul));
+    return true;
+  const u64 len = static_cast<u64>(static_cast<const char *>(nul) - start);
+  if (!budget.Charge(len))
+    return false;
+  out.assign(start, static_cast<std::size_t>(len));
+  return true;
+}
+
+[[nodiscard]] bool NarrowJsonToF32(const nlohmann::json &val, f32 &out) {
+  if (!val.is_number())
+    return false;
+  const f64 d = val.get<f64>();
+  if (!std::isfinite(d) || std::abs(d) > static_cast<f64>(std::numeric_limits<f32>::max()))
+    return false;
+  out = static_cast<f32>(d);
+  return std::isfinite(out);
 }
 
 /* Converts one binary record into a JSON object for SchemaMigratorRegistry
    when loading an older component schema version. */
-nlohmann::json DecodeRecordToJson(const ParsedComponentChunk &chunk, const u8 *rec) {
-  nlohmann::json obj = nlohmann::json::object();
+[[nodiscard]] bool DecodeRecordToJson(const ParsedComponentChunk &chunk, const u8 *rec,
+                                      DecodedByteBudget &budget, nlohmann::json &obj) {
+  obj = nlohmann::json::object();
   for (const ParsedFieldMeta &bf : chunk.fields) {
     if (bf.name.empty() || static_cast<u64>(bf.offset) + bf.stored_size > chunk.stride)
       continue;
@@ -387,7 +416,10 @@ nlohmann::json DecodeRecordToJson(const ParsedComponentChunk &chunk, const u8 *r
       if (bf.stored_size >= 4u) {
         u32 off = 0u;
         std::memcpy(&off, src, 4u);
-        obj[bf.name] = ReadInternedString(chunk.strtbl, chunk.strtbl_size, off);
+        std::string decoded;
+        if (!ReadInternedString(chunk.strtbl, chunk.strtbl_size, off, budget, decoded))
+          return false;
+        obj[bf.name] = std::move(decoded);
       }
       break;
     }
@@ -419,6 +451,8 @@ nlohmann::json DecodeRecordToJson(const ParsedComponentChunk &chunk, const u8 *r
           u32 len = 0u;
           std::memcpy(&len, chunk.varblob + var_off, 4u);
           if (static_cast<u64>(var_off) + 4u + len <= chunk.varblob_size) {
+            if (!budget.Charge(static_cast<u64>(len) * 2u))
+              return false;
             obj[bf.name] = EncodeHex(chunk.varblob + var_off + 4u, len);
           }
         }
@@ -429,7 +463,7 @@ nlohmann::json DecodeRecordToJson(const ParsedComponentChunk &chunk, const u8 *r
       break;
     }
   }
-  return obj;
+  return true;
 }
 
 /* Writes `val` to an integer or enum-sized field, rejecting other JSON kinds and
@@ -457,10 +491,7 @@ template <std::size_t N> [[nodiscard]] bool ReadFloats(const nlohmann::json &val
   if (!val.is_array() || val.size() != N)
     return false;
   for (std::size_t i = 0u; i < N; ++i) {
-    if (!val[i].is_number())
-      return false;
-    out[i] = val[i].get<f32>();
-    if (!std::isfinite(out[i]))
+    if (!NarrowJsonToF32(val[i], out[i]))
       return false;
   }
   return true;
@@ -470,14 +501,15 @@ template <std::size_t N> [[nodiscard]] bool ReadFloats(const nlohmann::json &val
    range does not fit the field. */
 [[nodiscard]] bool ApplyJsonToField(const ComponentFieldDesc &f, u8 *dst, const nlohmann::json &val,
                                     const LoadRemapContext &remap_ctx,
-                                    const ecs::codec::CodecEntityRemap &codec_remap) {
+                                    const ecs::codec::CodecEntityRemap &codec_remap,
+                                    DecodedByteBudget &budget) {
   switch (f.type) {
   case ComponentFieldType::F32: {
-    if (!val.is_number())
+    f32 v = 0.0f;
+    if (!NarrowJsonToF32(val, v))
       return false;
-    const f32 v = val.get<f32>();
     std::memcpy(dst, &v, sizeof(v));
-    return std::isfinite(v);
+    return true;
   }
   case ComponentFieldType::F64: {
     if (!val.is_number())
@@ -542,11 +574,15 @@ template <std::size_t N> [[nodiscard]] bool ReadFloats(const nlohmann::json &val
     return IsValidQuat(v);
   }
   case ComponentFieldType::String:
-  case ComponentFieldType::Path:
+  case ComponentFieldType::Path: {
     if (!val.is_string())
       return false;
-    *reinterpret_cast<std::string *>(dst) = val.get<std::string>();
+    const std::string &s = val.get_ref<const std::string &>();
+    if (!budget.Charge(s.size()))
+      return false;
+    *reinterpret_cast<std::string *>(dst) = s;
     return true;
+  }
   case ComponentFieldType::EntityRef: {
     u32 slot = kInvalidSlot;
     u8 bytes[sizeof(slot)];
@@ -595,6 +631,8 @@ template <std::size_t N> [[nodiscard]] bool ReadFloats(const nlohmann::json &val
     std::vector<u8> bytes;
     if (!f.array_read || !DecodeBytePayload(val, bytes))
       return false;
+    if (!budget.Charge(bytes.size()))
+      return false;
     return bytes.empty() || f.array_read(dst, bytes.data(), bytes.size(), &codec_remap);
   }
   }
@@ -605,12 +643,13 @@ template <std::size_t N> [[nodiscard]] bool ReadFloats(const nlohmann::json &val
    Missing fields keep their default. */
 [[nodiscard]] bool ApplyJsonToComponent(const ComponentTypeDesc &desc, u8 *obj,
                                         const nlohmann::json &j, const LoadRemapContext &remap_ctx,
-                                        const ecs::codec::CodecEntityRemap &codec_remap) {
+                                        const ecs::codec::CodecEntityRemap &codec_remap,
+                                        DecodedByteBudget &budget) {
   if (!j.is_object())
     return false;
   for (const ComponentFieldDesc &f : desc.fields) {
     const auto it = j.find(f.name);
-    if (it != j.end() && !ApplyJsonToField(f, obj + f.offset, *it, remap_ctx, codec_remap))
+    if (it != j.end() && !ApplyJsonToField(f, obj + f.offset, *it, remap_ctx, codec_remap, budget))
       return false;
   }
   return true;
@@ -1084,6 +1123,12 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
     }
 
     chunk.fields.reserve(field_count);
+    std::unordered_set<std::string> seen_field_names;
+    std::unordered_set<u64> seen_field_hashes;
+    std::vector<std::pair<u64, u64>> occupied_ranges;
+    seen_field_names.reserve(field_count);
+    seen_field_hashes.reserve(field_count);
+    occupied_ranges.reserve(field_count);
     for (u32 fi = 0u; fi < field_count; ++fi) {
       ParsedFieldMeta fm{};
       u32 fname_len = 0u;
@@ -1098,6 +1143,33 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
           !ReadPod(body, cursor, fm.offset)) {
         return std::unexpected(
             Error{ErrorCategory::InvalidArgument, "Truncated component field metadata"});
+      }
+      if (!fm.name.empty() && !seen_field_names.insert(fm.name).second) {
+        return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                     "Duplicate field name '" + fm.name + "' in component '" +
+                                         chunk.stable_name + "'"});
+      }
+      if (!seen_field_hashes.insert(fm.name_hash).second) {
+        return std::unexpected(
+            Error{ErrorCategory::InvalidArgument,
+                  "Duplicate field name hash in component '" + chunk.stable_name + "'"});
+      }
+      if (fm.stored_size > 0u) {
+        const u64 start = fm.offset;
+        const u64 end = start + fm.stored_size;
+        if (end > chunk.stride) {
+          return std::unexpected(
+              Error{ErrorCategory::InvalidArgument,
+                    "Field offset/size exceeds stride in component '" + chunk.stable_name + "'"});
+        }
+        for (const auto &[s, e] : occupied_ranges) {
+          if (start < e && s < end) {
+            return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                         "Overlapping or duplicate field offset in component '" +
+                                             chunk.stable_name + "'"});
+          }
+        }
+        occupied_ranges.emplace_back(start, end);
       }
       chunk.fields.push_back(std::move(fm));
     }
@@ -1234,6 +1306,11 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
 
   WorldLoadSummary summary{};
   summary.entity_count = hdr.entity_count;
+  DecodedByteBudget decoded_budget{
+      .used = 0u,
+      .limit =
+          std::min<u64>(512u * 1024u * 1024u, std::max<u64>(1u * 1024u * 1024u, blob.size() * 8u)),
+  };
   std::unordered_set<const ComponentFieldDesc *> warned_enums;
 
   for (const ParsedComponentChunk &chunk : chunks) {
@@ -1269,7 +1346,13 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
       const u8 *rec = chunk.records + static_cast<std::size_t>(r) * chunk.stride;
 
       if (needs_migration) {
-        JsonValue rec_json = mosaic::detail::JsonAccess::Adopt(DecodeRecordToJson(chunk, rec));
+        nlohmann::json decoded_obj;
+        if (!DecodeRecordToJson(chunk, rec, decoded_budget, decoded_obj)) {
+          RollbackEntities(world, slot_to_entity);
+          return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                       "World blob decoded heap budget exceeded during migration"});
+        }
+        JsonValue rec_json = mosaic::detail::JsonAccess::Adopt(std::move(decoded_obj));
         for (const ComponentMigratorFn &step_fn : migration_plan) {
           VoidResult step = step_fn(rec_json);
           if (!step) {
@@ -1279,7 +1362,7 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
         }
         summary.migrations_applied += static_cast<u32>(migration_plan.size());
         if (!ApplyJsonToComponent(*desc, obj, mosaic::detail::JsonAccess::Raw(rec_json), remap_ctx,
-                                  codec_remap)) {
+                                  codec_remap, decoded_budget)) {
           RollbackEntities(world, slot_to_entity);
           return std::unexpected(
               Error{ErrorCategory::InvalidArgument,
@@ -1320,8 +1403,13 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
             break;
           u32 off = 0u;
           std::memcpy(&off, src, 4u);
-          *reinterpret_cast<std::string *>(obj + f->offset) =
-              ReadInternedString(chunk.strtbl, chunk.strtbl_size, off);
+          std::string decoded;
+          if (!ReadInternedString(chunk.strtbl, chunk.strtbl_size, off, decoded_budget, decoded)) {
+            RollbackEntities(world, slot_to_entity);
+            return std::unexpected(
+                Error{ErrorCategory::InvalidArgument, "World blob decoded heap budget exceeded"});
+          }
+          *reinterpret_cast<std::string *>(obj + f->offset) = std::move(decoded);
           break;
         }
         case ComponentFieldType::EntityRef: {
@@ -1393,6 +1481,11 @@ Result<WorldLoadSummary> LoadWorldFromBlob(ecs::World &world, const TypeRegistry
             RollbackEntities(world, slot_to_entity);
             return std::unexpected(
                 Error{ErrorCategory::InvalidArgument, "Array field length out of bounds"});
+          }
+          if (!decoded_budget.Charge(len)) {
+            RollbackEntities(world, slot_to_entity);
+            return std::unexpected(
+                Error{ErrorCategory::InvalidArgument, "World blob decoded heap budget exceeded"});
           }
           if (!f->array_read(obj + f->offset, chunk.varblob + var_off + 4u, len, &codec_remap)) {
             RollbackEntities(world, slot_to_entity);
