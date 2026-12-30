@@ -54,6 +54,8 @@ private:
   AssetReader();
 
   u64 size_ = 0;
+  u64 zip_entry_offset_ = 0;
+  bool zip_streamed_ = false;
   std::intptr_t native_fd_ = -1;
   std::unique_ptr<std::ifstream> file_;
   std::shared_ptr<const ZipPack> zip_;

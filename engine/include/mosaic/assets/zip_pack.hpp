@@ -112,6 +112,21 @@ public:
   [[nodiscard]] MOSAIC_ASSETS_API Result<std::span<const u8>>
   ViewEntrySpan(std::string_view virtual_path) const;
 
+  struct StoredEntryRange {
+    u64 data_offset = 0;
+    u64 size = 0;
+  };
+
+  /// Locates a stored (uncompressed) entry's payload range after validating its local file header.
+  /// UnsupportedFormat if the entry is compressed.
+  [[nodiscard]] MOSAIC_ASSETS_API Result<StoredEntryRange>
+  LocateStoredEntry(std::string_view virtual_path) const;
+
+  /// Positional read from the underlying archive at `archive_offset` using thread-safe
+  /// pread/ReadFile.
+  [[nodiscard]] MOSAIC_ASSETS_API VoidResult ReadRawRange(u64 archive_offset,
+                                                          std::span<u8> dst) const;
+
 private:
   struct EntryRecord {
     std::string path;

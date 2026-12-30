@@ -1014,9 +1014,12 @@ Result<std::vector<u8>> Assets::ReadBytes(std::string_view virtual_path,
 AssetReader::AssetReader() = default;
 
 AssetReader::AssetReader(AssetReader &&other) noexcept
-    : size_(std::exchange(other.size_, 0)), native_fd_(std::exchange(other.native_fd_, -1)),
-      file_(std::move(other.file_)), zip_(std::move(other.zip_)),
-      view_(std::exchange(other.view_, std::span<const u8>{})), owned_(std::move(other.owned_)) {}
+    : size_(std::exchange(other.size_, 0)),
+      zip_entry_offset_(std::exchange(other.zip_entry_offset_, 0)),
+      zip_streamed_(std::exchange(other.zip_streamed_, false)),
+      native_fd_(std::exchange(other.native_fd_, -1)), file_(std::move(other.file_)),
+      zip_(std::move(other.zip_)), view_(std::exchange(other.view_, std::span<const u8>{})),
+      owned_(std::move(other.owned_)) {}
 
 AssetReader &AssetReader::operator=(AssetReader &&other) noexcept {
   if (this != &other) {
@@ -1026,6 +1029,8 @@ AssetReader &AssetReader::operator=(AssetReader &&other) noexcept {
     }
 #endif
     size_ = std::exchange(other.size_, 0);
+    zip_entry_offset_ = std::exchange(other.zip_entry_offset_, 0);
+    zip_streamed_ = std::exchange(other.zip_streamed_, false);
     native_fd_ = std::exchange(other.native_fd_, -1);
     file_ = std::move(other.file_);
     zip_ = std::move(other.zip_);
@@ -1068,6 +1073,10 @@ Result<std::size_t> AssetReader::ReadAt(u64 offset, std::span<u8> dst) {
     return count;
   }
 #endif
+  if (zip_streamed_ && zip_) {
+    MOSAIC_TRY(zip_->ReadRawRange(zip_entry_offset_ + offset, dst.subspan(0u, count)));
+    return count;
+  }
   if (file_) {
     file_->clear();
     file_->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
@@ -1103,11 +1112,20 @@ Result<AssetReader> Assets::OpenReader(std::string_view virtual_path) const {
         reader.view_ = *view;
         reader.size_ = view->size();
       } else if (view.error().category == ErrorCategory::UnsupportedFormat) {
-        auto data = m.zip->ReadEntry(*rel);
-        if (!data)
-          return std::unexpected(std::move(data.error()));
-        reader.owned_ = std::move(*data);
-        reader.size_ = reader.owned_.size();
+        if (auto range = m.zip->LocateStoredEntry(*rel)) {
+          reader.zip_ = m.zip;
+          reader.zip_entry_offset_ = range->data_offset;
+          reader.size_ = range->size;
+          reader.zip_streamed_ = true;
+        } else if (range.error().category == ErrorCategory::UnsupportedFormat) {
+          auto data = m.zip->ReadEntry(*rel);
+          if (!data)
+            return std::unexpected(std::move(data.error()));
+          reader.owned_ = std::move(*data);
+          reader.size_ = reader.owned_.size();
+        } else {
+          return std::unexpected(std::move(range.error()));
+        }
       } else {
         return std::unexpected(std::move(view.error()));
       }

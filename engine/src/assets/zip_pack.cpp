@@ -1321,6 +1321,53 @@ Result<std::span<const u8>> ZipPack::ViewEntrySpan(std::string_view virtual_path
   return view;
 }
 
+Result<ZipPack::StoredEntryRange> ZipPack::LocateStoredEntry(std::string_view virtual_path) const {
+  const auto it = index_.find(virtual_path);
+  if (it == index_.end()) {
+    return std::unexpected(Error{ErrorCategory::FileNotFound, "Entry not found in ZIP archive: '" +
+                                                                  std::string(virtual_path) + "'"});
+  }
+
+  const std::size_t entry_idx = it->second;
+  const EntryRecord &rec = entries_[entry_idx];
+  if (rec.compression_method != kMethodStore) {
+    return std::unexpected(Error{
+        ErrorCategory::UnsupportedFormat,
+        "Direct range streaming is only available for Store ZIP entries: '" + rec.path + "'"});
+  }
+  if (static_cast<u64>(rec.uncompressed_size) > limits_.max_entry_uncompressed_bytes) {
+    return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                 "ZIP entry '" + rec.path +
+                                     "' uncompressed size exceeds max_entry_uncompressed_bytes"});
+  }
+  if (rec.compressed_size != rec.uncompressed_size) {
+    return std::unexpected(
+        Error{ErrorCategory::ParseFailure,
+              "Corrupt Store ZIP entry '" + rec.path + "': compressed size != uncompressed size"});
+  }
+
+  MOSAIC_TRY_ASSIGN(const u64 data_offset, ResolveDataOffset(entry_idx, rec));
+  return StoredEntryRange{data_offset, static_cast<u64>(rec.uncompressed_size)};
+}
+
+VoidResult ZipPack::ReadRawRange(u64 archive_offset, std::span<u8> dst) const {
+  if (dst.empty()) {
+    return {};
+  }
+  if (archive_offset > file_size_ || static_cast<u64>(dst.size()) > file_size_ - archive_offset) {
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure, "ZIP range read exceeds archive bounds"});
+  }
+  const std::span<const u8> archive = ArchiveSpan();
+  const bool use_span = !archive.empty();
+  if (!ReadSourceAt(use_span, archive, native_handle_, path_, archive_offset, dst.data(),
+                    dst.size())) {
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure, "Failed to read range from ZIP archive"});
+  }
+  return {};
+}
+
 Result<std::vector<u8>> ZipPack::ReadEntry(std::string_view virtual_path) const {
   const auto it = index_.find(virtual_path);
   if (it == index_.end()) {
