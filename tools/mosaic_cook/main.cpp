@@ -215,46 +215,63 @@ int CmdPackZip(const fs::path &input_dir, const fs::path &output_zip) {
   std::size_t stored_aligned_count = 0;
   std::size_t deflated_count = 0;
 
-  for (fs::recursive_directory_iterator it(input_dir, ec), end; it != end; it.increment(ec)) {
+  fs::recursive_directory_iterator it(input_dir, ec);
+  if (ec) {
+    std::cerr << "error: failed to traverse input directory: " << ec.message() << "\n";
+    return 1;
+  }
+  const fs::recursive_directory_iterator end;
+  while (it != end) {
+    const fs::directory_entry &dir_entry = *it;
+    const bool is_dir = dir_entry.is_directory(ec);
+    if (ec) {
+      std::cerr << "error: failed to stat directory entry: " << ec.message() << "\n";
+      return 1;
+    }
+    if (!is_dir) {
+      const bool is_reg = dir_entry.is_regular_file(ec);
+      if (ec) {
+        std::cerr << "error: failed to stat file entry: " << ec.message() << "\n";
+        return 1;
+      }
+      if (is_reg) {
+        const fs::path canonical_file = fs::canonical(dir_entry.path(), ec);
+        if (ec || !IsPathWithinRoot(canonical_root, canonical_file)) {
+          std::cerr << "error: file escapes input directory: " << dir_entry.path().string() << "\n";
+          return 1;
+        }
+
+        const fs::path rel = fs::relative(dir_entry.path(), input_dir, ec);
+        const std::string rel_path = Utf8(rel);
+        if (ec || !IsSafeRelativePath(rel_path)) {
+          std::cerr << "error: unsafe relative path: " << rel_path << "\n";
+          return 1;
+        }
+
+        PackFileEntry item{};
+        item.rel_path = rel_path;
+        item.disk_path = dir_entry.path();
+
+        const std::string ext_lower = ToLowerAscii(dir_entry.path().extension().string());
+        if (ShouldStoreAligned4k(ext_lower)) {
+          item.compress = false;
+          item.align_4k = true;
+          ++stored_aligned_count;
+        } else {
+          item.compress = true;
+          item.align_4k = false;
+          ++deflated_count;
+        }
+
+        entries.push_back(std::move(item));
+      }
+    }
+
+    it.increment(ec);
     if (ec) {
       std::cerr << "error: failed while traversing input directory: " << ec.message() << "\n";
       return 1;
     }
-    const fs::directory_entry &dir_entry = *it;
-    if (dir_entry.is_directory(ec))
-      continue;
-    if (!dir_entry.is_regular_file(ec))
-      continue;
-
-    const fs::path canonical_file = fs::canonical(dir_entry.path(), ec);
-    if (ec || !IsPathWithinRoot(canonical_root, canonical_file)) {
-      std::cerr << "error: file escapes input directory: " << dir_entry.path().string() << "\n";
-      return 1;
-    }
-
-    const fs::path rel = fs::relative(dir_entry.path(), input_dir, ec);
-    const std::string rel_path = Utf8(rel);
-    if (ec || !IsSafeRelativePath(rel_path)) {
-      std::cerr << "error: unsafe relative path: " << rel_path << "\n";
-      return 1;
-    }
-
-    PackFileEntry item{};
-    item.rel_path = rel_path;
-    item.disk_path = dir_entry.path();
-
-    const std::string ext_lower = ToLowerAscii(dir_entry.path().extension().string());
-    if (ShouldStoreAligned4k(ext_lower)) {
-      item.compress = false;
-      item.align_4k = true;
-      ++stored_aligned_count;
-    } else {
-      item.compress = true;
-      item.align_4k = false;
-      ++deflated_count;
-    }
-
-    entries.push_back(std::move(item));
   }
 
   std::sort(entries.begin(), entries.end(),

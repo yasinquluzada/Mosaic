@@ -1,10 +1,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string>
 #include <vector>
 
+#include <mosaic/base/hash.hpp>
 #include <mosaic/base/reflect.hpp>
 #include <mosaic/ecs/components_core.hpp>
 #include <mosaic/ecs/relations.hpp>
@@ -36,10 +38,26 @@ const mosaic::serialize::TypeRegistry &FuzzRegistry() {
 }
 
 void FuzzWorldSerializerBytes(std::span<const std::uint8_t> bytes) {
-  mosaic::ecs::World world;
-  (void)mosaic::serialize::LoadWorldFromBlob(world, FuzzRegistry(), bytes);
+  {
+    mosaic::ecs::World world;
+    (void)mosaic::serialize::LoadWorldFromBlob(world, FuzzRegistry(), bytes);
+  }
+  /* Recompute the 64-bit FNV-1a payload checksum (offset 16..23 over bytes
+     24..end) so mutated blobs reach the binary chunk parser instead of exiting
+     at the header checksum check. */
+  constexpr std::size_t kHeaderSize = 24u;
+  constexpr std::size_t kChecksumOffset = 16u;
+  if (bytes.size() >= kHeaderSize) {
+    std::vector<std::uint8_t> patched(bytes.begin(), bytes.end());
+    const u64 hash =
+        mosaic::base::Fnv1a64Bytes(patched.data() + kHeaderSize, patched.size() - kHeaderSize);
+    std::memcpy(patched.data() + kChecksumOffset, &hash, sizeof(hash));
+    mosaic::ecs::World world;
+    (void)mosaic::serialize::LoadWorldFromBlob(world, FuzzRegistry(), patched);
+  }
 }
 
+#if !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
 void RunSmokeCorpusOnce() {
   static bool ran = false;
   if (ran)
@@ -77,6 +95,7 @@ void RunSmokeCorpusOnce() {
   mosaic::fuzz::RunMutatedCorpus(0x4D4F5357574F524Cull, world_seeds, 4u, 256u,
                                  FuzzWorldSerializerBytes);
 }
+#endif
 
 } /* namespace */
 

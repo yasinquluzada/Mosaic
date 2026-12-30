@@ -50,6 +50,7 @@ constexpr u32 kSpirvStorageStorageBuffer = 12u;
 
 /* Bounds on type sizing, far above anything a portable shader block can reach. */
 constexpr u32 kMaxTypeDepth = 32u;
+constexpr u32 kMaxTypeSizeWork = 65536u;
 constexpr u64 kMaxBlockBytes = 1ull << 30u;
 
 struct TypeInfo {
@@ -63,11 +64,29 @@ struct MemberLayout {
   bool row_major = false;
 };
 
+struct SizeMemoKey {
+  u32 type_id = 0u;
+  u32 matrix_stride = 0u;
+  bool row_major = false;
+
+  bool operator==(const SizeMemoKey &other) const noexcept = default;
+};
+
+struct SizeMemoKeyHash {
+  [[nodiscard]] std::size_t operator()(const SizeMemoKey &k) const noexcept {
+    const std::size_t h1 =
+        std::hash<u64>{}((static_cast<u64>(k.type_id) << 32u) | static_cast<u64>(k.matrix_stride));
+    const std::size_t h2 = std::hash<bool>{}(k.row_major);
+    return h1 ^ (h2 << 1u);
+  }
+};
+
 struct TypeTable {
   std::unordered_map<u32, TypeInfo> types;
   std::unordered_map<u32, u32> constants;
   std::unordered_map<u32, u32> array_strides;
   std::unordered_map<u64, MemberLayout> members;
+  mutable std::unordered_map<SizeMemoKey, std::optional<u64>, SizeMemoKeyHash> size_cache;
 
   [[nodiscard]] static u64 MemberKey(u32 type_id, u32 member) noexcept {
     return (static_cast<u64>(type_id) << 32u) | member;
@@ -76,26 +95,42 @@ struct TypeTable {
   /* Bytes from the start of a value of type_id to the end of its last scalar, or nullopt when the
    * layout is not fully described (runtime arrays, specialization-sized arrays). */
   [[nodiscard]] std::optional<u64> Size(u32 type_id, const MemberLayout &layout, u32 depth) const {
+    u32 work_remaining = kMaxTypeSizeWork;
+    return SizeImpl(type_id, layout, depth, work_remaining);
+  }
+
+  [[nodiscard]] std::optional<u64> SizeImpl(u32 type_id, const MemberLayout &layout, u32 depth,
+                                            u32 &work_remaining) const {
     const auto it = types.find(type_id);
-    if (it == types.end() || depth > kMaxTypeDepth) {
+    if (it == types.end() || depth > kMaxTypeDepth || work_remaining == 0u) {
       return std::nullopt;
     }
+    --work_remaining;
+
+    const SizeMemoKey memo_key{type_id, layout.matrix_stride, layout.row_major};
+    if (const auto cached = size_cache.find(memo_key); cached != size_cache.end()) {
+      return cached->second;
+    }
+
     const std::vector<u32> &ops = it->second.operands;
     u64 size = 0u;
     switch (it->second.opcode) {
     case kSpirvOpTypeInt:
     case kSpirvOpTypeFloat:
       if (ops.empty()) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
       size = ops[0] / 8u;
       break;
     case kSpirvOpTypeVector: {
       if (ops.size() < 2u) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
-      const auto component = Size(ops[0], layout, depth + 1u);
+      const auto component = SizeImpl(ops[0], layout, depth + 1u, work_remaining);
       if (!component || ops[1] > 16u) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
       size = *component * ops[1];
@@ -103,11 +138,13 @@ struct TypeTable {
     }
     case kSpirvOpTypeMatrix: {
       if (ops.size() < 2u) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
       const auto column = types.find(ops[0]);
       if (column == types.end() || column->second.operands.size() < 2u ||
           layout.matrix_stride == 0u) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
       const u32 count = layout.row_major ? column->second.operands[1] : ops[1];
@@ -116,11 +153,13 @@ struct TypeTable {
     }
     case kSpirvOpTypeArray: {
       if (ops.size() < 2u) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
       const auto length = constants.find(ops[1]);
       const auto stride = array_strides.find(type_id);
       if (length == constants.end() || stride == array_strides.end()) {
+        size_cache.emplace(memo_key, std::nullopt);
         return std::nullopt;
       }
       size = static_cast<u64>(stride->second) * length->second;
@@ -130,21 +169,26 @@ struct TypeTable {
       for (std::size_t m = 0u; m < ops.size(); ++m) {
         const auto member = members.find(MemberKey(type_id, static_cast<u32>(m)));
         if (member == members.end() || !member->second.offset) {
+          size_cache.emplace(memo_key, std::nullopt);
           return std::nullopt;
         }
-        const auto member_size = Size(ops[m], member->second, depth + 1u);
+        const auto member_size = SizeImpl(ops[m], member->second, depth + 1u, work_remaining);
         if (!member_size) {
+          size_cache.emplace(memo_key, std::nullopt);
           return std::nullopt;
         }
         size = std::max(size, *member->second.offset + *member_size);
       }
       break;
     default:
+      size_cache.emplace(memo_key, std::nullopt);
       return std::nullopt;
     }
     if (size > kMaxBlockBytes) {
+      size_cache.emplace(memo_key, std::nullopt);
       return std::nullopt;
     }
+    size_cache.emplace(memo_key, size);
     return size;
   }
 

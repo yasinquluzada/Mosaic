@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -766,6 +767,71 @@ TEST_SUITE("MosaicCook") {
     CHECK((reflected->contains("\"type_name\": \"Elem\"") ||
            reflected->contains("\"type_name\":\"Elem\"")));
     CHECK((reflected->contains("\"size\": 16") || reflected->contains("\"size\":16")));
+  }
+
+  TEST_CASE("ReflectSpirv memoizes 32-deep binary-DAG structs without exponential blowup") {
+    std::vector<u32> words = {0x07230203u, 0x00010500u, 0u, 128u, 0u};
+    const auto op = [&](u32 code, std::initializer_list<u32> operands) {
+      words.push_back((static_cast<u32>(operands.size() + 1u) << 16u) | code);
+      words.insert(words.end(), operands.begin(), operands.end());
+    };
+
+    /* Build a 31-level DAG: %1 = float, %2..%32 = struct { prev, prev }.
+       Without memoization, TypeTable::Size() would visit ~2^31 nodes. */
+    op(22u, {1u, 32u}); /* %1 = OpTypeFloat 32 */
+    for (u32 lvl = 2u; lvl <= 31u; ++lvl) {
+      op(72u, {lvl, 0u, 35u, 0u}); /* OpMemberDecorate %lvl 0 Offset 0 */
+      op(72u, {lvl, 1u, 35u, 4u}); /* OpMemberDecorate %lvl 1 Offset 4 */
+      op(30u, {lvl, lvl - 1u, lvl - 1u});
+    }
+    const u32 root_struct = 31u;
+    op(71u, {root_struct, 2u}); /* OpDecorate %31 Block */
+    op(71u, {40u, 34u, 0u});    /* OpDecorate %40 DescriptorSet 0 */
+    op(71u, {40u, 33u, 0u});    /* OpDecorate %40 Binding 0 */
+    op(32u, {39u, 2u, root_struct});
+    op(59u, {39u, 40u, 2u});
+
+    const std::span<const u8> bytes(reinterpret_cast<const u8 *>(words.data()),
+                                    words.size() * sizeof(u32));
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto reflected = cook::ReflectSpirv(bytes);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    REQUIRE_MESSAGE(reflected.has_value(), (reflected ? "" : reflected.error().message));
+    CHECK(elapsed_ms < 1000);
+  }
+
+  TEST_CASE("cook::ReadFileBytes rejects directories cleanly") {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "mosaic_cook_read_dir_test";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    REQUIRE_FALSE(ec);
+
+    const auto res = cook::ReadFileBytes(dir);
+    CHECK_FALSE(res.has_value());
+    CHECK(res.error().category == ErrorCategory::InvalidArgument);
+
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  TEST_CASE("cook::CookKtx2 rejects overflow and excessive image dimensions") {
+    assets::DecodedImage img{};
+    img.channels = 4u;
+    img.pixels.assign(64u, 255u);
+
+    img.width = 0x10000u;
+    img.height = 0x10000u;
+    const auto r1 = cook::CookKtx2(img, cook::Ktx2Format::Bc7Unorm, false);
+    CHECK_FALSE(r1.has_value());
+    CHECK(r1.error().category == ErrorCategory::InvalidArgument);
+
+    img.width = assets::kMaxImageDimension + 1u;
+    img.height = 4u;
+    const auto r2 = cook::CookKtx2(img, cook::Ktx2Format::Bc7Srgb, true);
+    CHECK_FALSE(r2.has_value());
+    CHECK(r2.error().category == ErrorCategory::InvalidArgument);
   }
 
 } /* TEST_SUITE("MosaicCook") */

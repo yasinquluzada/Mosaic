@@ -202,14 +202,22 @@ Result<CookedTexture> CookKtx2(const assets::DecodedImage &image, Ktx2Format for
   if (!LookupFormat(format, info)) {
     return std::unexpected(Error{ErrorCategory::UnsupportedFormat, "CookKtx2: unsupported format"});
   }
-  if (image.width == 0u || image.height == 0u || image.channels != 4u ||
-      image.pixels.size() < static_cast<u64>(image.width) * image.height * 4u) {
+  if (image.width == 0u || image.height == 0u || image.width > assets::kMaxImageDimension ||
+      image.height > assets::kMaxImageDimension || image.channels != 4u) {
+    return std::unexpected(Error{ErrorCategory::InvalidArgument, "CookKtx2: invalid RGBA8 image"});
+  }
+  const u64 pixel_count = static_cast<u64>(image.width) * static_cast<u64>(image.height);
+  if (pixel_count > assets::kMaxImagePixels || image.pixels.size() < pixel_count * 4ull) {
     return std::unexpected(Error{ErrorCategory::InvalidArgument, "CookKtx2: invalid RGBA8 image"});
   }
 
   std::vector<assets::MipLevel> chain;
   if (mipmaps) {
     chain = assets::GenerateMipChainRgba8(image, info.transfer == kDfdTransferSrgb);
+    if (chain.empty()) {
+      return std::unexpected(
+          Error{ErrorCategory::InvalidArgument, "CookKtx2: failed to generate mip chain"});
+    }
   } else {
     chain.push_back({image.width, image.height, image.pixels});
   }

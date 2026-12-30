@@ -16,13 +16,33 @@ namespace fs = std::filesystem;
 namespace mosaic::cook {
 
 Result<std::vector<u8>> ReadFileBytes(const fs::path &path) {
+  constexpr u64 kMaxCookInputFileBytes = 512ull * 1024ull * 1024ull;
+  std::error_code ec;
+  const fs::file_status st = fs::status(path, ec);
+  if (ec || !fs::exists(st)) {
+    return std::unexpected(Error{ErrorCategory::FileNotFound, "File not found: " + path.string()});
+  }
+  if (!fs::is_regular_file(st)) {
+    return std::unexpected(
+        Error{ErrorCategory::InvalidArgument, "Path is not a regular file: " + path.string()});
+  }
+  const u64 file_size = static_cast<u64>(fs::file_size(path, ec));
+  if (ec) {
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure, "Failed to determine file size: " + path.string()});
+  }
+  if (file_size > kMaxCookInputFileBytes) {
+    return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                 "File exceeds maximum supported size: " + path.string()});
+  }
+
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
     return std::unexpected(
         Error{ErrorCategory::IoFailure, "Failed to open file for reading: " + path.string()});
   }
   const std::streampos end_pos = in.tellg();
-  if (end_pos < 0) {
+  if (end_pos < 0 || static_cast<u64>(end_pos) > kMaxCookInputFileBytes) {
     return std::unexpected(
         Error{ErrorCategory::IoFailure, "Failed to determine file size: " + path.string()});
   }
