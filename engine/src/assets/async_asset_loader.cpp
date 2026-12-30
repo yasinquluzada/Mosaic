@@ -2,6 +2,8 @@
 #include <mosaic/base/hash.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <mutex>
@@ -90,11 +92,13 @@ struct ReloadListenerEntry {
 struct AsyncAssetLoader::Impl {
   std::mutex lifecycle;
   mutable std::mutex mutex;
+  std::condition_variable submitters_cv;
   jobsystem::Counter jobs;
   AsyncLoaderLimits limits;
   u32 max_concurrency = 0u;
-  u32 pumps = 0u;   /* jobs submitted and not yet retired */
-  u32 loading = 0u; /* loader functions currently running */
+  u32 pumps = 0u;                /* jobs submitted and not yet retired */
+  u32 loading = 0u;              /* loader functions currently running */
+  u32 in_flight_submitters = 0u; /* callers between ReservePumpsLocked and SubmitPumps completion */
   u32 outstanding = 0u;
   u64 rejected = 0u;
   bool initialized = false;
@@ -147,14 +151,24 @@ struct AsyncAssetLoader::Impl {
     }
     const auto count = static_cast<u32>(std::min<std::size_t>(
         {max_concurrency - pumps, PendingCountLocked(), limits.max_ready - held}));
-    pumps += count;
+    if (count > 0u) {
+      pumps += count;
+      ++in_flight_submitters;
+    }
     return count;
   }
 
   /* Must run unlocked: without job system workers a submission executes inline. */
   void SubmitPumps(u32 count) {
+    if (count == 0u) {
+      return;
+    }
     for (u32 i = 0u; i < count; ++i) {
       jobs.Submit([this](const jobsystem::JobArgs &) { Pump(); }, jobsystem::Priority::Background);
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    if (in_flight_submitters > 0u && --in_flight_submitters == 0u) {
+      submitters_cv.notify_all();
     }
   }
 
@@ -336,9 +350,9 @@ AsyncAssetLoader::AsyncAssetLoader(AsyncLoaderLimits limits) : impl_(std::make_u
 AsyncAssetLoader::~AsyncAssetLoader() { Shutdown(); }
 
 void AsyncAssetLoader::Initialize(u32 max_concurrency) {
-  std::lock_guard guard(impl_->lifecycle);
   u32 pumps = 0u;
   {
+    std::lock_guard guard(impl_->lifecycle);
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->initialized) {
       return;
@@ -356,7 +370,7 @@ void AsyncAssetLoader::Shutdown() {
   std::deque<std::shared_ptr<LoadJob>> discarded_pending[kPriorityCount];
   std::unordered_map<DedupKey, std::shared_ptr<LoadJob>, DedupKeyHash> discarded_in_flight;
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
     impl_->stopping = true;
     impl_->initialized = false;
     /* Account for queued, executing and completed-but-unpolled jobs, including
@@ -375,6 +389,9 @@ void AsyncAssetLoader::Shutdown() {
       discarded_pending[i].swap(impl_->pending_queues[i]);
     }
     discarded_in_flight.swap(impl_->in_flight_by_key);
+    /* Wait for any caller between ReservePumpsLocked() and SubmitPumps() to
+       finish posting its jobs before draining the counter. */
+    impl_->submitters_cv.wait(lock, [this]() { return impl_->in_flight_submitters == 0u; });
   }
   for (std::size_t i = 0u; i < kPriorityCount; ++i) {
     discarded_pending[i].clear();
@@ -575,12 +592,20 @@ AsyncLoaderStats AsyncAssetLoader::Stats() const {
 }
 
 VoidResult AsyncAssetLoader::WatchDirectory(PathArg dir, f32 debounce_seconds) {
-  if (debounce_seconds < 0.0f) {
+  if (!std::isfinite(debounce_seconds) || debounce_seconds < 0.0f) {
     return std::unexpected(
-        Error{ErrorCategory::InvalidArgument, "debounce_seconds must be non-negative"});
+        Error{ErrorCategory::InvalidArgument, "debounce_seconds must be finite and non-negative"});
   }
 
 #if defined(MOSAIC_HAS_FILE_WATCHER)
+  std::lock_guard guard(impl_->lifecycle);
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->stopping) {
+      return std::unexpected(
+          Error{ErrorCategory::InvalidArgument, "Cannot watch directory after Shutdown()"});
+    }
+  }
   StopWatching();
 
   {
@@ -662,7 +687,7 @@ void AsyncAssetLoader::RemoveReloadListener(u64 listener_id) {
 }
 
 u32 AsyncAssetLoader::PollHotReloads(f32 dt_seconds) {
-  const f32 step = dt_seconds > 0.0f ? dt_seconds : 0.0f;
+  const f32 step = (std::isfinite(dt_seconds) && dt_seconds > 0.0f) ? dt_seconds : 0.0f;
   std::vector<std::string> ready_paths;
   std::vector<ReloadListenerEntry> listeners_copy;
 

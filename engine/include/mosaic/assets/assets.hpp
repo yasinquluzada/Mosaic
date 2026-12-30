@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <iosfwd>
 #include <memory>
 #include <optional>
@@ -53,6 +54,7 @@ private:
   AssetReader();
 
   u64 size_ = 0;
+  std::intptr_t native_fd_ = -1;
   std::unique_ptr<std::ifstream> file_;
   std::shared_ptr<const ZipPack> zip_;
   std::span<const u8> view_;

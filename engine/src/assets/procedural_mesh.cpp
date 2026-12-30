@@ -9,6 +9,11 @@ namespace {
 
 constexpr f32 kPi = std::numbers::pi_v<f32>;
 constexpr f32 kTwoPi = 2.0f * kPi;
+constexpr u32 kMaxProceduralSubdivisions = 4096u;
+
+[[nodiscard]] f32 SanitizePositiveDim(f32 value, f32 fallback) noexcept {
+  return (std::isfinite(value) && value > 0.0f) ? value : fallback;
+}
 
 [[nodiscard]] MeshVertex MakeVertex(f32 px, f32 py, f32 pz, f32 nx, f32 ny, f32 nz, f32 u, f32 v,
                                     f32 tx, f32 ty, f32 tz, f32 tw) noexcept {
@@ -56,9 +61,9 @@ void FinalizeSingleSubMesh(LoadedMesh &mesh, const char *name) {
 } /* namespace */
 
 LoadedMesh MakeBoxMesh(f32 sx, f32 sy, f32 sz) {
-  const f32 hx = (sx > 0.0f ? sx : 1.0f) * 0.5f;
-  const f32 hy = (sy > 0.0f ? sy : 1.0f) * 0.5f;
-  const f32 hz = (sz > 0.0f ? sz : 1.0f) * 0.5f;
+  const f32 hx = SanitizePositiveDim(sx, 1.0f) * 0.5f;
+  const f32 hy = SanitizePositiveDim(sy, 1.0f) * 0.5f;
+  const f32 hz = SanitizePositiveDim(sz, 1.0f) * 0.5f;
 
   LoadedMesh mesh;
   mesh.vertices.reserve(24u);
@@ -115,10 +120,10 @@ LoadedMesh MakeBoxMesh(f32 sx, f32 sy, f32 sz) {
 }
 
 LoadedMesh MakePlaneMesh(f32 width, f32 depth, u32 seg_x, u32 seg_z) {
-  const f32 w = (width > 0.0f) ? width : 10.0f;
-  const f32 d = (depth > 0.0f) ? depth : 10.0f;
-  const u32 sx = std::max(seg_x, 1u);
-  const u32 sz = std::max(seg_z, 1u);
+  const f32 w = SanitizePositiveDim(width, 10.0f);
+  const f32 d = SanitizePositiveDim(depth, 10.0f);
+  const u32 sx = std::clamp(seg_x, 1u, kMaxProceduralSubdivisions);
+  const u32 sz = std::clamp(seg_z, 1u, kMaxProceduralSubdivisions);
 
   const u32 cols = sx + 1u;
   const u32 rows = sz + 1u;
@@ -167,9 +172,9 @@ LoadedMesh MakePlaneMesh(f32 width, f32 depth, u32 seg_x, u32 seg_z) {
 }
 
 LoadedMesh MakeSphereMesh(f32 radius, u32 slices, u32 stacks) {
-  const f32 r = (radius > 0.0f) ? radius : 0.5f;
-  const u32 sl = std::max(slices, 3u);
-  const u32 st = std::max(stacks, 2u);
+  const f32 r = SanitizePositiveDim(radius, 0.5f);
+  const u32 sl = std::clamp(slices, 3u, kMaxProceduralSubdivisions);
+  const u32 st = std::clamp(stacks, 2u, kMaxProceduralSubdivisions);
   const u32 cols = sl + 1u;
 
   LoadedMesh mesh;
@@ -224,10 +229,10 @@ LoadedMesh MakeSphereMesh(f32 radius, u32 slices, u32 stacks) {
 }
 
 LoadedMesh MakeCylinderMesh(f32 radius, f32 height, u32 slices) {
-  const f32 r = (radius > 0.0f) ? radius : 0.5f;
-  const f32 h = (height > 0.0f) ? height : 1.0f;
+  const f32 r = SanitizePositiveDim(radius, 0.5f);
+  const f32 h = SanitizePositiveDim(height, 1.0f);
   const f32 half_h = h * 0.5f;
-  const u32 sl = std::max(slices, 3u);
+  const u32 sl = std::clamp(slices, 3u, kMaxProceduralSubdivisions);
   const u32 ring_verts = sl + 1u;
 
   LoadedMesh mesh;

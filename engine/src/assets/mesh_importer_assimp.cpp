@@ -38,6 +38,51 @@ constexpr unsigned int kAssimpImportFlags =
 
 /* Decoded images of one import together; the rest is left out. */
 constexpr u64 kMaxImportedPixels = 8u * kMaxImagePixels;
+constexpr u64 kMaxVertices = u64{1} << 24u;
+constexpr u64 kMaxIndices = u64{1} << 26u;
+constexpr std::size_t kMaxSubmeshes = 65536u;
+constexpr std::size_t kMaxJoints = std::size_t{1} << 16u;
+constexpr u64 kMaxKeyframes = u64{1} << 24u;
+
+[[nodiscard]] bool IsFiniteVec3(const glm::vec3 &v) noexcept {
+  return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] bool IsFiniteMat4(const glm::mat4 &m) noexcept {
+  for (int c = 0; c < 4; ++c) {
+    for (int r = 0; r < 4; ++r) {
+      if (!std::isfinite(m[c][r])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool IsPathWithinBaseDir(const std::filesystem::path &base_norm,
+                                       const std::filesystem::path &resolved_norm) {
+  if (resolved_norm.empty() || resolved_norm.is_absolute() || resolved_norm.has_root_name() ||
+      resolved_norm.has_root_directory()) {
+    return false;
+  }
+  auto base_it = base_norm.begin();
+  auto res_it = resolved_norm.begin();
+  for (; base_it != base_norm.end(); ++base_it) {
+    if (base_it->empty() || *base_it == ".") {
+      continue;
+    }
+    if (res_it == resolved_norm.end() || *res_it != *base_it) {
+      return false;
+    }
+    ++res_it;
+  }
+  for (; res_it != resolved_norm.end(); ++res_it) {
+    if (*res_it == "..") {
+      return false;
+    }
+  }
+  return true;
+}
 
 /* Reads a file that a document names, relative to the document. Exporters often
    write paths of the author's machine, so a file of that name next to the
@@ -47,10 +92,17 @@ constexpr u64 kMaxImportedPixels = 8u * kMaxImagePixels;
     return {};
   }
   std::ranges::replace(name, '\\', '/');
-  const auto base = PathFromUtf8<std::filesystem::path>(source.base_dir);
+  const auto base = PathFromUtf8<std::filesystem::path>(source.base_dir).lexically_normal();
   const std::string file_name = name.substr(name.rfind('/') + 1u);
   for (const std::string &candidate : {name, file_name}) {
+    if (candidate.empty() || candidate.front() == '/' || candidate.find(':') != std::string::npos ||
+        candidate.find('\0') != std::string::npos) {
+      continue;
+    }
     const auto path = (base / PathFromUtf8<std::filesystem::path>(candidate)).lexically_normal();
+    if (!IsPathWithinBaseDir(base, path)) {
+      continue;
+    }
     const std::u8string text = path.generic_u8string();
     if (auto bytes =
             source.assets->ReadBytes({reinterpret_cast<const char *>(text.data()), text.size()})) {
@@ -159,14 +211,14 @@ void ConfigureAssimpImporter(Assimp::Importer &importer, const UriSource &source
   const glm::quat rot = ToGlmQuat(ai_rot);
   const glm::vec3 scl = ToGlmVec3(ai_scl);
 
-  const bool finite_trs = std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z) &&
-                          std::isfinite(scl.x) && std::isfinite(scl.y) && std::isfinite(scl.z);
-  if (!finite_trs) {
-    return ToGlmMat4(m);
+  if (!IsFiniteVec3(pos) || !IsFiniteVec3(scl)) {
+    const glm::mat4 raw = ToGlmMat4(m);
+    return IsFiniteMat4(raw) ? raw : glm::mat4(1.0f);
   }
 
-  return glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(rot) *
-         glm::scale(glm::mat4(1.0f), scl);
+  const glm::mat4 composed =
+      glm::translate(glm::mat4(1.0f), pos) * glm::mat4_cast(rot) * glm::scale(glm::mat4(1.0f), scl);
+  return IsFiniteMat4(composed) ? composed : glm::mat4(1.0f);
 }
 
 bool MarkNeededNodes(const aiNode *node, const mosaic::base::StringMap<glm::mat4> &bone_offsets,
@@ -192,7 +244,7 @@ void CollectSkeletonNodes(const aiNode *node, i32 parent_joint_index,
                           const std::unordered_set<const aiNode *> &needed,
                           const mosaic::base::StringMap<glm::mat4> &bone_offsets,
                           SkeletonAsset &skel, mosaic::base::StringMap<u32> &name_to_joint) {
-  if (node == nullptr || !needed.contains(node)) {
+  if (node == nullptr || !needed.contains(node) || skel.joint_names.size() >= kMaxJoints) {
     return;
   }
 
@@ -203,8 +255,10 @@ void CollectSkeletonNodes(const aiNode *node, i32 parent_joint_index,
   skel.parent_indices.push_back(parent_joint_index);
 
   const auto offset_it = bone_offsets.find(name);
-  skel.inverse_bind_matrices.push_back((offset_it != bone_offsets.end()) ? offset_it->second
-                                                                         : glm::mat4(1.0f));
+  const glm::mat4 offset = (offset_it != bone_offsets.end() && IsFiniteMat4(offset_it->second))
+                               ? offset_it->second
+                               : glm::mat4(1.0f);
+  skel.inverse_bind_matrices.push_back(offset);
   skel.local_bind_poses.push_back(DecomposeLocalBindPose(node->mTransformation));
 
   name_to_joint.try_emplace(std::move(name), joint_idx);
@@ -231,7 +285,12 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
       if (bone == nullptr) {
         continue;
       }
-      bone_offsets.try_emplace(bone->mName.C_Str(), ToGlmMat4(bone->mOffsetMatrix));
+      if (bone_offsets.size() >= kMaxJoints && !bone_offsets.contains(bone->mName.C_Str())) {
+        continue;
+      }
+      const glm::mat4 offset = ToGlmMat4(bone->mOffsetMatrix);
+      bone_offsets.try_emplace(bone->mName.C_Str(),
+                               IsFiniteMat4(offset) ? offset : glm::mat4(1.0f));
     }
   }
 
@@ -248,7 +307,7 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
     CollectSkeletonNodes(scene->mRootNode, -1, needed, bone_offsets, skel, name_to_joint);
 
     const glm::mat4 root_xform = ToGlmMat4(scene->mRootNode->mTransformation);
-    const f32 det = glm::determinant(root_xform);
+    const f32 det = IsFiniteMat4(root_xform) ? glm::determinant(root_xform) : 0.0f;
     skel.global_inverse =
         (std::fabs(det) > 1e-8f && std::isfinite(det)) ? glm::inverse(root_xform) : glm::mat4(1.0f);
   }
@@ -256,7 +315,7 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
   /* Append any referenced bone whose node was absent from the scene hierarchy.
    */
   for (const auto &[bone_name, offset] : bone_offsets) {
-    if (name_to_joint.contains(bone_name)) {
+    if (name_to_joint.contains(bone_name) || skel.joint_names.size() >= kMaxJoints) {
       continue;
     }
     const u32 joint_idx = static_cast<u32>(skel.joint_names.size());
@@ -294,7 +353,7 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
       const u16 joint_idx = static_cast<u16>(jt->second);
       for (unsigned int w = 0u; w < bone->mNumWeights; ++w) {
         const aiVertexWeight &vw = bone->mWeights[w];
-        if (vw.mVertexId >= mesh->mNumVertices) {
+        if (vw.mVertexId >= mesh->mNumVertices || !std::isfinite(vw.mWeight)) {
           continue;
         }
         const u32 global_v = base_vertex + vw.mVertexId;
@@ -326,6 +385,7 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
     stripped_to_joint.emplace(StripBoneNamespace(result.skeleton->joint_names[i]), i);
   }
 
+  u64 keyframe_budget = 0ull;
   result.clips.reserve(scene->mNumAnimations);
   for (unsigned int a = 0u; a < scene->mNumAnimations; ++a) {
     const aiAnimation *anim = scene->mAnimations[a];
@@ -333,11 +393,14 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
       continue;
     }
 
-    const double tps = (anim->mTicksPerSecond > 0.0) ? anim->mTicksPerSecond : 25.0;
+    const double tps = (std::isfinite(anim->mTicksPerSecond) && anim->mTicksPerSecond > 0.0)
+                           ? anim->mTicksPerSecond
+                           : 25.0;
+    const f32 raw_duration = static_cast<f32>(anim->mDuration / tps);
 
     AnimationClip clip;
     clip.name = anim->mName.C_Str();
-    clip.duration = static_cast<f32>(anim->mDuration / tps);
+    clip.duration = (std::isfinite(raw_duration) && raw_duration >= 0.0f) ? raw_duration : 0.0f;
 
     if (anim->mNumChannels > 0u && anim->mChannels != nullptr) {
       clip.tracks.reserve(anim->mNumChannels);
@@ -361,29 +424,46 @@ void ExtractSkeletonAndAnimations(const aiScene *scene, const std::vector<u32> &
         track.joint_index = joint_index;
 
         if (ch->mNumPositionKeys > 0u && ch->mPositionKeys != nullptr) {
-          track.pos_times.reserve(ch->mNumPositionKeys);
-          track.positions.reserve(ch->mNumPositionKeys);
-          for (unsigned int k = 0u; k < ch->mNumPositionKeys; ++k) {
-            track.pos_times.push_back(static_cast<f32>(ch->mPositionKeys[k].mTime / tps));
-            track.positions.push_back(ToGlmVec3(ch->mPositionKeys[k].mValue));
+          const u64 count = std::min<u64>(ch->mNumPositionKeys, kMaxKeyframes - keyframe_budget);
+          keyframe_budget += count;
+          track.pos_times.reserve(static_cast<size_t>(count));
+          track.positions.reserve(static_cast<size_t>(count));
+          for (u64 k = 0u; k < count; ++k) {
+            const f32 t = static_cast<f32>(ch->mPositionKeys[k].mTime / tps);
+            const glm::vec3 v = ToGlmVec3(ch->mPositionKeys[k].mValue);
+            if (std::isfinite(t) && IsFiniteVec3(v)) {
+              track.pos_times.push_back(t);
+              track.positions.push_back(v);
+            }
           }
         }
 
         if (ch->mNumRotationKeys > 0u && ch->mRotationKeys != nullptr) {
-          track.rot_times.reserve(ch->mNumRotationKeys);
-          track.rotations.reserve(ch->mNumRotationKeys);
-          for (unsigned int k = 0u; k < ch->mNumRotationKeys; ++k) {
-            track.rot_times.push_back(static_cast<f32>(ch->mRotationKeys[k].mTime / tps));
-            track.rotations.push_back(ToGlmQuat(ch->mRotationKeys[k].mValue));
+          const u64 count = std::min<u64>(ch->mNumRotationKeys, kMaxKeyframes - keyframe_budget);
+          keyframe_budget += count;
+          track.rot_times.reserve(static_cast<size_t>(count));
+          track.rotations.reserve(static_cast<size_t>(count));
+          for (u64 k = 0u; k < count; ++k) {
+            const f32 t = static_cast<f32>(ch->mRotationKeys[k].mTime / tps);
+            if (std::isfinite(t)) {
+              track.rot_times.push_back(t);
+              track.rotations.push_back(ToGlmQuat(ch->mRotationKeys[k].mValue));
+            }
           }
         }
 
         if (ch->mNumScalingKeys > 0u && ch->mScalingKeys != nullptr) {
-          track.scl_times.reserve(ch->mNumScalingKeys);
-          track.scales.reserve(ch->mNumScalingKeys);
-          for (unsigned int k = 0u; k < ch->mNumScalingKeys; ++k) {
-            track.scl_times.push_back(static_cast<f32>(ch->mScalingKeys[k].mTime / tps));
-            track.scales.push_back(ToGlmVec3(ch->mScalingKeys[k].mValue));
+          const u64 count = std::min<u64>(ch->mNumScalingKeys, kMaxKeyframes - keyframe_budget);
+          keyframe_budget += count;
+          track.scl_times.reserve(static_cast<size_t>(count));
+          track.scales.reserve(static_cast<size_t>(count));
+          for (u64 k = 0u; k < count; ++k) {
+            const f32 t = static_cast<f32>(ch->mScalingKeys[k].mTime / tps);
+            const glm::vec3 v = ToGlmVec3(ch->mScalingKeys[k].mValue);
+            if (std::isfinite(t) && IsFiniteVec3(v)) {
+              track.scl_times.push_back(t);
+              track.scales.push_back(v);
+            }
           }
         }
 
@@ -548,7 +628,18 @@ void ExtractMaterials(const aiScene *scene, const UriSource &source, LoadedMesh 
     aiColor4D base_color(1.0f, 1.0f, 1.0f, 1.0f);
     if (mat->Get(AI_MATKEY_BASE_COLOR, base_color) == aiReturn_SUCCESS ||
         mat->Get(AI_MATKEY_COLOR_DIFFUSE, base_color) == aiReturn_SUCCESS) {
-      out.base_color_factor = {base_color.r, base_color.g, base_color.b, base_color.a};
+      if (std::isfinite(base_color.r)) {
+        out.base_color_factor[0] = base_color.r;
+      }
+      if (std::isfinite(base_color.g)) {
+        out.base_color_factor[1] = base_color.g;
+      }
+      if (std::isfinite(base_color.b)) {
+        out.base_color_factor[2] = base_color.b;
+      }
+      if (std::isfinite(base_color.a)) {
+        out.base_color_factor[3] = base_color.a;
+      }
     }
 
     f32 metallic = 0.0f;
@@ -565,7 +656,15 @@ void ExtractMaterials(const aiScene *scene, const UriSource &source, LoadedMesh 
 
     aiColor3D emissive(0.0f, 0.0f, 0.0f);
     if (mat->Get(AI_MATKEY_COLOR_EMISSIVE, emissive) == aiReturn_SUCCESS) {
-      out.emissive_factor = {emissive.r, emissive.g, emissive.b};
+      if (std::isfinite(emissive.r)) {
+        out.emissive_factor[0] = emissive.r;
+      }
+      if (std::isfinite(emissive.g)) {
+        out.emissive_factor[1] = emissive.g;
+      }
+      if (std::isfinite(emissive.b)) {
+        out.emissive_factor[2] = emissive.b;
+      }
     }
 
     aiString tex_path;
@@ -604,6 +703,7 @@ std::vector<AnimationClip> ExtractClipsForSkeleton(const aiScene *scene,
 
   const JointNameMap joints(target_skeleton);
 
+  u64 keyframe_budget = 0ull;
   clips.reserve(scene->mNumAnimations);
   for (unsigned int a = 0u; a < scene->mNumAnimations; ++a) {
     const aiAnimation *anim = scene->mAnimations[a];
@@ -611,11 +711,14 @@ std::vector<AnimationClip> ExtractClipsForSkeleton(const aiScene *scene,
       continue;
     }
 
-    const double tps = (anim->mTicksPerSecond > 0.0) ? anim->mTicksPerSecond : 25.0;
+    const double tps = (std::isfinite(anim->mTicksPerSecond) && anim->mTicksPerSecond > 0.0)
+                           ? anim->mTicksPerSecond
+                           : 25.0;
+    const f32 raw_duration = static_cast<f32>(anim->mDuration / tps);
 
     AnimationClip clip;
     clip.name = anim->mName.C_Str();
-    clip.duration = static_cast<f32>(anim->mDuration / tps);
+    clip.duration = (std::isfinite(raw_duration) && raw_duration >= 0.0f) ? raw_duration : 0.0f;
 
     if (anim->mNumChannels > 0u && anim->mChannels != nullptr) {
       clip.tracks.reserve(anim->mNumChannels);
@@ -634,29 +737,46 @@ std::vector<AnimationClip> ExtractClipsForSkeleton(const aiScene *scene,
         track.joint_index = *joint;
 
         if (ch->mNumPositionKeys > 0u && ch->mPositionKeys != nullptr) {
-          track.pos_times.reserve(ch->mNumPositionKeys);
-          track.positions.reserve(ch->mNumPositionKeys);
-          for (unsigned int k = 0u; k < ch->mNumPositionKeys; ++k) {
-            track.pos_times.push_back(static_cast<f32>(ch->mPositionKeys[k].mTime / tps));
-            track.positions.push_back(ToGlmVec3(ch->mPositionKeys[k].mValue));
+          const u64 count = std::min<u64>(ch->mNumPositionKeys, kMaxKeyframes - keyframe_budget);
+          keyframe_budget += count;
+          track.pos_times.reserve(static_cast<size_t>(count));
+          track.positions.reserve(static_cast<size_t>(count));
+          for (u64 k = 0u; k < count; ++k) {
+            const f32 t = static_cast<f32>(ch->mPositionKeys[k].mTime / tps);
+            const glm::vec3 v = ToGlmVec3(ch->mPositionKeys[k].mValue);
+            if (std::isfinite(t) && IsFiniteVec3(v)) {
+              track.pos_times.push_back(t);
+              track.positions.push_back(v);
+            }
           }
         }
 
         if (ch->mNumRotationKeys > 0u && ch->mRotationKeys != nullptr) {
-          track.rot_times.reserve(ch->mNumRotationKeys);
-          track.rotations.reserve(ch->mNumRotationKeys);
-          for (unsigned int k = 0u; k < ch->mNumRotationKeys; ++k) {
-            track.rot_times.push_back(static_cast<f32>(ch->mRotationKeys[k].mTime / tps));
-            track.rotations.push_back(ToGlmQuat(ch->mRotationKeys[k].mValue));
+          const u64 count = std::min<u64>(ch->mNumRotationKeys, kMaxKeyframes - keyframe_budget);
+          keyframe_budget += count;
+          track.rot_times.reserve(static_cast<size_t>(count));
+          track.rotations.reserve(static_cast<size_t>(count));
+          for (u64 k = 0u; k < count; ++k) {
+            const f32 t = static_cast<f32>(ch->mRotationKeys[k].mTime / tps);
+            if (std::isfinite(t)) {
+              track.rot_times.push_back(t);
+              track.rotations.push_back(ToGlmQuat(ch->mRotationKeys[k].mValue));
+            }
           }
         }
 
         if (ch->mNumScalingKeys > 0u && ch->mScalingKeys != nullptr) {
-          track.scl_times.reserve(ch->mNumScalingKeys);
-          track.scales.reserve(ch->mNumScalingKeys);
-          for (unsigned int k = 0u; k < ch->mNumScalingKeys; ++k) {
-            track.scl_times.push_back(static_cast<f32>(ch->mScalingKeys[k].mTime / tps));
-            track.scales.push_back(ToGlmVec3(ch->mScalingKeys[k].mValue));
+          const u64 count = std::min<u64>(ch->mNumScalingKeys, kMaxKeyframes - keyframe_budget);
+          keyframe_budget += count;
+          track.scl_times.reserve(static_cast<size_t>(count));
+          track.scales.reserve(static_cast<size_t>(count));
+          for (u64 k = 0u; k < count; ++k) {
+            const f32 t = static_cast<f32>(ch->mScalingKeys[k].mTime / tps);
+            const glm::vec3 v = ToGlmVec3(ch->mScalingKeys[k].mValue);
+            if (std::isfinite(t) && IsFiniteVec3(v)) {
+              track.scl_times.push_back(t);
+              track.scales.push_back(v);
+            }
           }
         }
 
@@ -733,13 +853,18 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
       if (node == nullptr) {
         continue;
       }
-      const glm::mat4 world_mat = parent_mat * ToGlmMat4(node->mTransformation);
+      const glm::mat4 local_mat = ToGlmMat4(node->mTransformation);
+      const glm::mat4 world_mat = IsFiniteMat4(local_mat) ? (parent_mat * local_mat) : parent_mat;
       for (unsigned int i = 0u; i < node->mNumMeshes; ++i) {
         const unsigned int mi = node->mMeshes[i];
         if (mi < scene->mNumMeshes) {
+          if (instances.size() >= kMaxSubmeshes) {
+            return std::unexpected(
+                Error{ErrorCategory::UnsupportedFormat, "MeshLoader: too many submeshes"});
+          }
           instances.push_back(MeshInstance{
               .mesh_index = mi,
-              .world_xform = world_mat,
+              .world_xform = IsFiniteMat4(world_mat) ? world_mat : glm::mat4(1.0f),
               .node_name = node->mName.C_Str(),
           });
         }
@@ -750,6 +875,10 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
     }
   } else {
     /* Skinned meshes stay in bind-pose space for skeleton/skinning evaluation. */
+    if (scene->mNumMeshes > kMaxSubmeshes) {
+      return std::unexpected(
+          Error{ErrorCategory::UnsupportedFormat, "MeshLoader: too many submeshes"});
+    }
     instances.reserve(scene->mNumMeshes);
     for (unsigned int m = 0u; m < scene->mNumMeshes; ++m) {
       instances.push_back(MeshInstance{.mesh_index = m, .world_xform = glm::mat4(1.0f)});
@@ -767,9 +896,11 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
     }
     if (!mesh->mVertices || !mesh->mFaces ||
         (scene->mNumMaterials > 0u && mesh->mMaterialIndex >= scene->mNumMaterials) ||
-        mesh->mNumVertices > U32_MAX - total_vertices ||
-        mesh->mNumFaces > (U32_MAX - total_indices) / 3ull) {
-      return std::unexpected(Error{ErrorCategory::ParseFailure, "Invalid mesh ranges"});
+        mesh->mNumVertices > kMaxVertices - total_vertices ||
+        mesh->mNumFaces > (kMaxIndices - total_indices) / 3ull ||
+        valid_submeshes >= kMaxSubmeshes) {
+      return std::unexpected(
+          Error{ErrorCategory::ParseFailure, "Invalid or excessive mesh ranges"});
     }
     total_vertices += mesh->mNumVertices;
     total_indices += static_cast<u64>(mesh->mNumFaces) * 3ull;
@@ -794,9 +925,10 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
 
     const glm::mat3 linear = glm::mat3(inst.world_xform);
     const f32 det = glm::determinant(linear);
-    const bool flip_winding = (!has_bones && det < 0.0f);
-    const glm::mat3 normal_mat =
-        (std::abs(det) > 1e-8f) ? glm::transpose(glm::inverse(linear)) : glm::mat3(1.0f);
+    const bool flip_winding = (!has_bones && std::isfinite(det) && det < 0.0f);
+    const glm::mat3 normal_mat = (std::isfinite(det) && std::abs(det) > 1e-8f)
+                                     ? glm::transpose(glm::inverse(linear))
+                                     : glm::mat3(1.0f);
 
     const bool has_normals = mesh->HasNormals();
     const bool has_uv0 = mesh->HasTextureCoords(0u);
@@ -805,8 +937,16 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
     for (unsigned int v = 0u; v < mesh->mNumVertices; ++v) {
       MeshVertex vert;
       const aiVector3D &p = mesh->mVertices[v];
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        return std::unexpected(
+            Error{ErrorCategory::ParseFailure, "MeshLoader: vertex position is not finite"});
+      }
       if (!has_bones) {
         const glm::vec4 wp = inst.world_xform * glm::vec4(p.x, p.y, p.z, 1.0f);
+        if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z)) {
+          return std::unexpected(
+              Error{ErrorCategory::ParseFailure, "MeshLoader: transformed vertex is not finite"});
+        }
         vert.px = wp.x;
         vert.py = wp.y;
         vert.pz = wp.z;
@@ -833,8 +973,8 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
 
       if (has_uv0) {
         const aiVector3D &uv = mesh->mTextureCoords[0][v];
-        vert.u = uv.x;
-        vert.v = uv.y;
+        vert.u = std::isfinite(uv.x) ? uv.x : 0.0f;
+        vert.v = std::isfinite(uv.y) ? uv.y : 0.0f;
       }
 
       if (has_tangents) {
@@ -843,6 +983,8 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
         const f32 tlen = glm::length(wt);
         if (tlen > 1e-6f && std::isfinite(tlen)) {
           wt /= tlen;
+        } else {
+          wt = glm::vec3(1.0f, 0.0f, 0.0f);
         }
         vert.tx = wt.x;
         vert.ty = wt.y;
@@ -855,7 +997,8 @@ ExtractLoadedMesh(const aiScene *scene, const Assimp::Importer &importer, const 
           const f32 cy = n.z * t.x - n.x * t.z;
           const f32 cz = n.x * t.y - n.y * t.x;
           const f32 handedness = cx * b.x + cy * b.y + cz * b.z;
-          vert.tw = ((handedness < 0.0f) != flip_winding) ? -1.0f : 1.0f;
+          vert.tw =
+              (std::isfinite(handedness) && (handedness < 0.0f) != flip_winding) ? -1.0f : 1.0f;
         }
       }
 

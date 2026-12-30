@@ -789,4 +789,94 @@ TEST_SUITE("AssetsAndScene") {
     CHECK_FALSE(assets.Exists("item.json:$DATA").has_value());
   }
 
+  TEST_CASE("ResolvePatchedJson enforces cumulative decoded byte budget on $mixins") {
+    ScopedTempDir tmp("mixin_byte_budget");
+    const fs::path base = tmp.Path() / "base";
+    fs::create_directories(base);
+
+    /* 1 MiB leaf string referenced 200 times (~200 MiB > 128 MiB budget) with
+       very few JSON nodes (far below the 1,000,000 node cap). */
+    const std::string payload(1024u * 1024u, 'x');
+    WriteFileText(base / "leaf.json", "{\"blob\":\"" + payload + "\"}");
+
+    std::string layer1 = "{";
+    for (int i = 0; i < 20; ++i) {
+      if (i > 0) {
+        layer1 += ",";
+      }
+      layer1 += "\"k" + std::to_string(i) + "\":{\"$mixins\":\"leaf.json\"}";
+    }
+    layer1 += "}";
+    WriteFileText(base / "layer1.json", layer1);
+
+    std::string root = "{";
+    for (int i = 0; i < 10; ++i) {
+      if (i > 0) {
+        root += ",";
+      }
+      root += "\"g" + std::to_string(i) + "\":{\"$mixins\":\"layer1.json\"}";
+    }
+    root += "}";
+    WriteFileText(base / "root.json", root);
+
+    mosaic::Assets assets;
+    REQUIRE(assets.MountDirectory("base", base.string(), 0).has_value());
+
+    const auto res = assets.ResolvePatchedJson("root.json", 32u);
+    CHECK_FALSE(res.has_value());
+  }
+
+  TEST_CASE("ZipPack rejects local file header vs central directory mismatches") {
+    ScopedTempDir tmp("zip_lfh_mismatch");
+    const fs::path zip_path = tmp.Path() / "valid.zip";
+
+    const std::vector<u8> payload{'h', 'e', 'l', 'l', 'o', ' ', 'z', 'i', 'p'};
+    const std::array<mosaic::ZipEntryInput, 1> entries = {
+        mosaic::ZipEntryInput{.path = "data/hello.txt", .data = payload, .compress = false},
+    };
+    REQUIRE(mosaic::WriteZipArchive(zip_path.string(), entries).has_value());
+
+    std::ifstream ifs(zip_path, std::ios::binary);
+    REQUIRE(ifs.is_open());
+    const std::vector<u8> good_bytes((std::istreambuf_iterator<char>(ifs)),
+                                     std::istreambuf_iterator<char>());
+    REQUIRE(good_bytes.size() > 45u);
+
+    /* Tamper LFH compression method (offset 8..9): change Store (0) to Deflate (8). */
+    {
+      std::vector<u8> bad = good_bytes;
+      bad[8] = 8u;
+      auto pack = mosaic::ZipPack::OpenMemory(bad);
+      REQUIRE(pack.has_value());
+      CHECK_FALSE(pack->ReadEntry("data/hello.txt").has_value());
+    }
+
+    /* Tamper LFH encryption flag (offset 6, bit 0). */
+    {
+      std::vector<u8> bad = good_bytes;
+      bad[6] |= 0x01u;
+      auto pack = mosaic::ZipPack::OpenMemory(bad);
+      REQUIRE(pack.has_value());
+      CHECK_FALSE(pack->ReadEntry("data/hello.txt").has_value());
+    }
+
+    /* Tamper LFH compressed size (offset 18..21) while bit 3 is clear. */
+    {
+      std::vector<u8> bad = good_bytes;
+      bad[18] ^= 0x01u;
+      auto pack = mosaic::ZipPack::OpenMemory(bad);
+      REQUIRE(pack.has_value());
+      CHECK_FALSE(pack->ReadEntry("data/hello.txt").has_value());
+    }
+
+    /* Tamper LFH filename bytes (offset 30..43). */
+    {
+      std::vector<u8> bad = good_bytes;
+      bad[30] = 'X';
+      auto pack = mosaic::ZipPack::OpenMemory(bad);
+      REQUIRE(pack.has_value());
+      CHECK_FALSE(pack->ReadEntry("data/hello.txt").has_value());
+    }
+  }
+
 } /* TEST_SUITE("AssetsAndScene") */

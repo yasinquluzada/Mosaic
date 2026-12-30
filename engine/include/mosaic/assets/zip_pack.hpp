@@ -130,6 +130,7 @@ private:
 
   std::string path_;
   u64 file_size_ = 0;
+  u64 cd_offset_ = 0;
   ZipLimits limits_{};
   std::vector<EntryRecord> entries_;
   base::StringMap<std::size_t> index_;

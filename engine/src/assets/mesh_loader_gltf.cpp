@@ -13,6 +13,7 @@
 
 #include <mosaic/assets/assets.hpp>
 #include <mosaic/assets/texture_loader.hpp>
+#include <mosaic/base/hash.hpp>
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
@@ -22,6 +23,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -36,6 +38,7 @@ namespace {
 /* Upper bounds that keep a hostile document from exhausting memory or time;
    allocation failure is fatal without exceptions. */
 constexpr size_t kMaxDocumentBytes = size_t{1} << 30u;
+constexpr size_t kMaxExternalBufferBytes = 512u * 1024u * 1024u;
 constexpr size_t kMaxAccessorCount = size_t{1} << 26u;
 constexpr size_t kMaxVertices = size_t{1} << 24u;
 constexpr size_t kMaxIndices = size_t{1} << 26u;
@@ -205,6 +208,9 @@ struct Document {
     doc.bin.assign(bytes, bytes + data.bin_size);
     data.bin = doc.bin.data();
   }
+  doc.external.reserve(data.buffers_count);
+  base::StringMap<size_t> loaded_external;
+  size_t external_bytes_total = 0u;
   for (size_t i = 0u; i < data.buffers_count; ++i) {
     cgltf_buffer &buffer = data.buffers[i];
     if (buffer.uri == nullptr) {
@@ -213,7 +219,11 @@ struct Document {
       }
       continue;
     }
-    buffer.uri[cgltf_decode_string(buffer.uri)] = '\0';
+    const size_t decoded_len = cgltf_decode_string(buffer.uri);
+    buffer.uri[decoded_len] = '\0';
+    if (std::strlen(buffer.uri) != decoded_len) {
+      return Malformed("buffer URI contains embedded NUL");
+    }
     if (IsDataUri(buffer.uri)) {
       MOSAIC_TRY_ASSIGN(const auto payload, Base64Payload(buffer.uri));
       if (buffer.size > payload.second) {
@@ -225,12 +235,27 @@ struct Document {
     if (source.assets == nullptr) {
       return Unsupported("external buffer needs an asset source (use LoadMesh): " + path);
     }
+    if (const auto it = loaded_external.find(path); it != loaded_external.end()) {
+      std::vector<u8> &cached = doc.external[it->second];
+      if (cached.size() < buffer.size) {
+        return Malformed("external buffer is truncated: " + path);
+      }
+      buffer.data = cached.data();
+      buffer.data_free_method = cgltf_data_free_method_none;
+      continue;
+    }
     MOSAIC_TRY_ASSIGN(std::vector<u8> bytes, source.assets->ReadBytes(path));
+    if (bytes.size() > kMaxExternalBufferBytes - external_bytes_total) {
+      return Unsupported("external buffers exceed the byte budget");
+    }
+    external_bytes_total += bytes.size();
     if (bytes.size() < buffer.size) {
       return Malformed("external buffer is truncated: " + path);
     }
+    const size_t slot = doc.external.size();
     doc.external.push_back(std::move(bytes));
-    buffer.data = doc.external.back().data();
+    loaded_external.emplace(path, slot);
+    buffer.data = doc.external[slot].data();
     buffer.data_free_method = cgltf_data_free_method_none;
   }
   if (cgltf_load_buffers(&options, &data, nullptr) != cgltf_result_success) {
@@ -417,10 +442,19 @@ private:
 
 [[nodiscard]] glm::mat4 LocalMatrix(const cgltf_node &node) {
   if (node.has_matrix) {
-    return glm::make_mat4(node.matrix);
+    const glm::mat4 m = glm::make_mat4(node.matrix);
+    return IsFinite(m) ? m : glm::mat4(1.0f);
   }
-  return ComposeTrs(glm::make_vec3(node.translation), NormalizedQuat(node.rotation),
-                    glm::make_vec3(node.scale));
+  const glm::vec3 t = (std::isfinite(node.translation[0]) && std::isfinite(node.translation[1]) &&
+                       std::isfinite(node.translation[2]))
+                          ? glm::make_vec3(node.translation)
+                          : glm::vec3(0.0f);
+  const glm::vec3 s =
+      (std::isfinite(node.scale[0]) && std::isfinite(node.scale[1]) && std::isfinite(node.scale[2]))
+          ? glm::make_vec3(node.scale)
+          : glm::vec3(1.0f);
+  const glm::mat4 out = ComposeTrs(t, NormalizedQuat(node.rotation), s);
+  return IsFinite(out) ? out : glm::mat4(1.0f);
 }
 
 /* Bind poses are pure TRS: shear in an authored matrix is dropped. */
@@ -435,12 +469,13 @@ private:
     scale = -scale;
   }
   for (int c = 0; c < 3; ++c) {
-    if (std::abs(scale[c]) < 1e-12f) {
+    if (!std::isfinite(scale[c]) || std::abs(scale[c]) < 1e-12f) {
       return m;
     }
     basis[c] /= scale[c];
   }
-  return ComposeTrs(glm::vec3(m[3]), glm::normalize(glm::quat_cast(basis)), scale);
+  const glm::mat4 out = ComposeTrs(glm::vec3(m[3]), glm::normalize(glm::quat_cast(basis)), scale);
+  return IsFinite(out) ? out : m;
 }
 
 [[nodiscard]] std::string NodeName(const cgltf_data &data, const cgltf_node &node) {
@@ -1018,6 +1053,10 @@ using JointOfNode = std::function<std::optional<u32>(const cgltf_node &)>;
     JointTrack &track = clip.tracks[i];
     const auto [node, animated] = tracked[i];
     if ((animated & 1u) == 0u && node->has_translation) {
+      if (!std::isfinite(node->translation[0]) || !std::isfinite(node->translation[1]) ||
+          !std::isfinite(node->translation[2])) {
+        return Malformed("node translation is not finite");
+      }
       track.pos_times = {0.0f};
       track.positions = {glm::make_vec3(node->translation)};
     }
@@ -1026,6 +1065,10 @@ using JointOfNode = std::function<std::optional<u32>(const cgltf_node &)>;
       track.rotations = {NormalizedQuat(node->rotation)};
     }
     if ((animated & 4u) == 0u && node->has_scale) {
+      if (!std::isfinite(node->scale[0]) || !std::isfinite(node->scale[1]) ||
+          !std::isfinite(node->scale[2])) {
+        return Malformed("node scale is not finite");
+      }
       track.scl_times = {0.0f};
       track.scales = {glm::make_vec3(node->scale)};
     }
@@ -1143,7 +1186,11 @@ private:
     const cgltf_texture *orm = nullptr;
     if (material.has_pbr_metallic_roughness) {
       const cgltf_pbr_metallic_roughness &pbr = material.pbr_metallic_roughness;
-      std::copy_n(pbr.base_color_factor, 4, out.base_color_factor.begin());
+      for (size_t c = 0u; c < 4u; ++c) {
+        if (std::isfinite(pbr.base_color_factor[c])) {
+          out.base_color_factor[c] = pbr.base_color_factor[c];
+        }
+      }
       if (std::isfinite(pbr.metallic_factor)) {
         out.metallic_factor = std::clamp(pbr.metallic_factor, 0.0f, 1.0f);
       }
@@ -1156,7 +1203,11 @@ private:
     if (albedo == nullptr && material.has_pbr_specular_glossiness) {
       albedo = material.pbr_specular_glossiness.diffuse_texture.texture;
     }
-    std::copy_n(material.emissive_factor, 3, out.emissive_factor.begin());
+    for (size_t c = 0u; c < 3u; ++c) {
+      if (std::isfinite(material.emissive_factor[c])) {
+        out.emissive_factor[c] = material.emissive_factor[c];
+      }
+    }
     MOSAIC_TRY(images.Assign(albedo, out.albedo_texture_path, out.albedo_image, budget));
     MOSAIC_TRY(images.Assign(material.normal_texture.texture, out.normal_texture_path,
                              out.normal_image, budget));

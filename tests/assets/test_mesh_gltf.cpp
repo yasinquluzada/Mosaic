@@ -383,6 +383,30 @@ TEST_SUITE("GltfMeshLoader") {
     write_model("tri%20data.bin", "../textures/paint.tga");
     CHECK_FALSE(mosaic::assets::LoadMeshFromFile(model_path).has_value());
 
+    /* NUL-bearing buffer URIs (%00 and \u0000) must be rejected. */
+    for (const char *nul_uri : {"tri%00data.bin", "tri\\u0000data.bin"}) {
+      CAPTURE(nul_uri);
+      write_model(nul_uri, "../textures/paint.tga");
+      CHECK_FALSE(mosaic::assets::LoadMesh(assets, "models/tri.gltf").has_value());
+    }
+
+    /* Duplicate external buffer URIs reuse the cached buffer cleanly. */
+    {
+      std::string dup_json = glb.Json(StaticBody(R"({"mesh":0})"), "tri%20data.bin");
+      const std::string single_buf = R"("buffers":[{"uri":"tri%20data.bin","byteLength":)" +
+                                     std::to_string(glb.bin.size()) + R"(}])";
+      const std::string double_buf =
+          R"("buffers":[{"uri":"tri%20data.bin","byteLength":)" + std::to_string(glb.bin.size()) +
+          R"(},{"uri":"tri%20data.bin","byteLength":)" + std::to_string(glb.bin.size()) + R"(}])";
+      const size_t pos = dup_json.find(single_buf);
+      REQUIRE(pos != std::string::npos);
+      dup_json.replace(pos, single_buf.size(), double_buf);
+      WriteBytes(root / "pack" / "models" / "dup.gltf", {dup_json.begin(), dup_json.end()});
+      const auto dup_mesh = mosaic::assets::LoadMesh(assets, "models/dup.gltf");
+      REQUIRE_MESSAGE(dup_mesh.has_value(), dup_mesh.error().message);
+      CHECK(dup_mesh->vertices.size() == 3u);
+    }
+
     std::filesystem::remove_all(root);
   }
 

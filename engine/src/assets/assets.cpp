@@ -17,6 +17,13 @@
 #include "virtual_path_internal.hpp"
 #include <mosaic/base/path_arg.hpp>
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace mosaic {
 
 namespace {
@@ -98,6 +105,151 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
   return resolved;
 }
 
+#if !defined(_WIN32)
+
+void ClosePosixFd(int fd) noexcept {
+  if (fd < 0) {
+    return;
+  }
+  int rc = 0;
+  do {
+    rc = ::close(fd);
+  } while (rc < 0 && errno == EINTR);
+}
+
+struct ScopedPosixFd {
+  int fd = -1;
+  ~ScopedPosixFd() { ClosePosixFd(fd); }
+  int Release() noexcept { return std::exchange(fd, -1); }
+};
+
+struct OpenedContainedFile {
+  int fd = -1;
+  u64 size = 0;
+};
+
+/* Walks canonical_root component-by-component with openat(O_NOFOLLOW|O_CLOEXEC)
+   and validates S_ISREG via fstat on the opened descriptor, eliminating
+   symlink and FIFO TOCTOU races. Returns fd == -1 when the path does not exist
+   or is not a regular file. */
+[[nodiscard]] Result<OpenedContainedFile>
+OpenContainedRegularFilePosix(std::string_view canonical_root_utf8,
+                              std::string_view normalized_rel_path) {
+  const std::string root_str(canonical_root_utf8);
+  int dir_fd = -1;
+  do {
+    dir_fd = ::open(root_str.c_str(), O_RDONLY | O_DIRECTORY
+#ifdef O_CLOEXEC
+                                          | O_CLOEXEC
+#endif
+    );
+  } while (dir_fd < 0 && errno == EINTR);
+  if (dir_fd < 0) {
+    if (errno == ENOENT || errno == ENOTDIR) {
+      return OpenedContainedFile{};
+    }
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure, "Failed to open mount root '" + root_str + "'"});
+  }
+  ScopedPosixFd cur_dir{dir_fd};
+
+  std::size_t pos = 0;
+  while (pos <= normalized_rel_path.size()) {
+    const std::size_t slash = normalized_rel_path.find('/', pos);
+    const bool is_last = (slash == std::string_view::npos);
+    const std::size_t end = is_last ? normalized_rel_path.size() : slash;
+    const std::string seg(normalized_rel_path.substr(pos, end - pos));
+    if (seg.empty() || seg == "." || seg == "..") {
+      return std::unexpected(
+          Error{ErrorCategory::InvalidArgument,
+                "Invalid path segment in '" + std::string(normalized_rel_path) + "'"});
+    }
+
+    int flags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    flags |= is_last ? O_NONBLOCK : O_DIRECTORY;
+
+    int next_fd = -1;
+    do {
+      next_fd = ::openat(cur_dir.fd, seg.c_str(), flags);
+    } while (next_fd < 0 && errno == EINTR);
+
+    if (next_fd < 0) {
+      const int err = errno;
+      if (err == ENOENT || err == ENOTDIR) {
+        return OpenedContainedFile{};
+      }
+      if (err == ELOOP) {
+        return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                     "Security violation: symlink traversal disallowed for '" +
+                                         std::string(normalized_rel_path) + "'"});
+      }
+      if (err == EISDIR && is_last) {
+        return OpenedContainedFile{};
+      }
+      return std::unexpected(
+          Error{ErrorCategory::IoFailure,
+                "Failed to open asset '" + std::string(normalized_rel_path) + "'"});
+    }
+
+    if (is_last) {
+      ScopedPosixFd file_guard{next_fd};
+      struct stat st {};
+      if (::fstat(file_guard.fd, &st) != 0) {
+        return std::unexpected(
+            Error{ErrorCategory::IoFailure,
+                  "Failed to stat asset '" + std::string(normalized_rel_path) + "'"});
+      }
+      if (!S_ISREG(st.st_mode)) {
+        return OpenedContainedFile{};
+      }
+      if (st.st_size < 0) {
+        return std::unexpected(
+            Error{ErrorCategory::IoFailure,
+                  "Invalid negative file size for '" + std::string(normalized_rel_path) + "'"});
+      }
+      return OpenedContainedFile{file_guard.Release(), static_cast<u64>(st.st_size)};
+    }
+
+    ClosePosixFd(cur_dir.fd);
+    cur_dir.fd = next_fd;
+    pos = slash + 1;
+  }
+
+  return OpenedContainedFile{};
+}
+
+[[nodiscard]] Result<std::vector<u8>> ReadPosixFdAll(int fd, u64 size, std::string_view label) {
+  if (size > static_cast<u64>(std::numeric_limits<std::size_t>::max())) {
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure,
+              "Asset file size exceeds addressable memory: '" + std::string(label) + "'"});
+  }
+  std::vector<u8> data(static_cast<std::size_t>(size));
+  std::size_t offset = 0u;
+  while (offset < data.size()) {
+    const ssize_t n =
+        ::pread(fd, data.data() + offset, data.size() - offset, static_cast<off_t>(offset));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::unexpected(
+          Error{ErrorCategory::IoFailure, "Failed to read file: '" + std::string(label) + "'"});
+    }
+    if (n == 0) {
+      return std::unexpected(
+          Error{ErrorCategory::IoFailure, "Short read from file: '" + std::string(label) + "'"});
+    }
+    offset += static_cast<std::size_t>(n);
+  }
+  return data;
+}
+
+#else
+
 [[nodiscard]] Result<std::vector<u8>> ReadFileBytes(const std::filesystem::path &file_path) {
   std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
   if (!ifs.is_open()) {
@@ -122,6 +274,33 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
     }
   }
   return data;
+}
+
+#endif
+
+[[nodiscard]] Result<std::optional<std::vector<u8>>>
+ReadContainedDirectoryFile(std::string_view canonical_root_utf8,
+                           std::string_view normalized_rel_path) {
+#if !defined(_WIN32)
+  MOSAIC_TRY_ASSIGN(const OpenedContainedFile opened,
+                    OpenContainedRegularFilePosix(canonical_root_utf8, normalized_rel_path));
+  if (opened.fd < 0) {
+    return std::optional<std::vector<u8>>{std::nullopt};
+  }
+  ScopedPosixFd guard{opened.fd};
+  MOSAIC_TRY_ASSIGN(std::vector<u8> data,
+                    ReadPosixFdAll(guard.fd, opened.size, normalized_rel_path));
+  return std::optional<std::vector<u8>>{std::move(data)};
+#else
+  MOSAIC_TRY_ASSIGN(const std::filesystem::path resolved,
+                    ResolveContainedPath(canonical_root_utf8, normalized_rel_path));
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(resolved, ec)) {
+    return std::optional<std::vector<u8>>{std::nullopt};
+  }
+  MOSAIC_TRY_ASSIGN(std::vector<u8> data, ReadFileBytes(resolved));
+  return std::optional<std::vector<u8>>{std::move(data)};
+#endif
 }
 
 [[nodiscard]] std::optional<std::string_view> StripMountPrefix(std::string_view mount_prefix,
@@ -152,20 +331,73 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
          (obj.contains("$append") || obj.contains("$prepend") || obj.contains("$remove"));
 }
 
-[[nodiscard]] bool ChargeJsonNodes(const nlohmann::json &node, size_t &remaining) noexcept {
-  if (remaining == 0u)
+constexpr std::size_t kMaxPatchedJsonBytes = 128u * 1024u * 1024u;
+constexpr std::size_t kJsonNodeByteOverhead = 32u;
+
+struct JsonBudget {
+  std::size_t remaining_nodes = 1'000'000u;
+  std::size_t remaining_bytes = kMaxPatchedJsonBytes;
+};
+
+[[nodiscard]] bool ChargeJsonBytes(const nlohmann::json &node,
+                                   std::size_t &remaining_bytes) noexcept {
+  auto take = [&](std::size_t n) noexcept -> bool {
+    if (n > remaining_bytes) {
+      return false;
+    }
+    remaining_bytes -= n;
+    return true;
+  };
+  if (!take(kJsonNodeByteOverhead)) {
     return false;
-  --remaining;
+  }
+  if (node.is_string()) {
+    return take(node.get_ref<const std::string &>().size());
+  }
   if (node.is_object()) {
     for (const auto &[k, v] : node.items()) {
-      (void)k;
-      if (!ChargeJsonNodes(v, remaining))
+      if (!take(k.size() + kJsonNodeByteOverhead) || !ChargeJsonBytes(v, remaining_bytes)) {
         return false;
+      }
     }
   } else if (node.is_array()) {
     for (const auto &el : node) {
-      if (!ChargeJsonNodes(el, remaining))
+      if (!ChargeJsonBytes(el, remaining_bytes)) {
         return false;
+      }
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool ChargeJsonNodes(const nlohmann::json &node, JsonBudget &budget) noexcept {
+  if (budget.remaining_nodes == 0u || kJsonNodeByteOverhead > budget.remaining_bytes) {
+    return false;
+  }
+  --budget.remaining_nodes;
+  budget.remaining_bytes -= kJsonNodeByteOverhead;
+  if (node.is_string()) {
+    const std::size_t len = node.get_ref<const std::string &>().size();
+    if (len > budget.remaining_bytes) {
+      return false;
+    }
+    budget.remaining_bytes -= len;
+  } else if (node.is_object()) {
+    for (const auto &[k, v] : node.items()) {
+      const std::size_t key_cost = k.size() + kJsonNodeByteOverhead;
+      if (key_cost > budget.remaining_bytes) {
+        return false;
+      }
+      budget.remaining_bytes -= key_cost;
+      if (!ChargeJsonNodes(v, budget)) {
+        return false;
+      }
+    }
+  } else if (node.is_array()) {
+    for (const auto &el : node) {
+      if (!ChargeJsonNodes(el, budget)) {
+        return false;
+      }
     }
   }
   return true;
@@ -195,7 +427,7 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
 }
 
 [[nodiscard]] VoidResult ApplyMergePatch(nlohmann::json &target, const nlohmann::json &patch,
-                                         u32 depth, u32 max_depth) {
+                                         u32 depth, u32 max_depth, JsonBudget &budget) {
   if (depth > max_depth) {
     return std::unexpected(
         Error{ErrorCategory::InvalidArgument,
@@ -203,6 +435,10 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
   }
 
   if (!patch.is_object()) {
+    if (!ChargeJsonNodes(patch, budget)) {
+      return std::unexpected(
+          Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
+    }
     target = patch;
     return {};
   }
@@ -245,6 +481,10 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
       }
       nlohmann::json next = nlohmann::json::array();
       for (const auto &item : pre) {
+        if (!ChargeJsonNodes(item, budget)) {
+          return std::unexpected(
+              Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
+        }
         next.push_back(item);
       }
       for (auto &item : target) {
@@ -260,6 +500,10 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
             Error{ErrorCategory::ParseFailure, "'$append' directive must be a JSON array"});
       }
       for (const auto &item : app) {
+        if (!ChargeJsonNodes(item, budget)) {
+          return std::unexpected(
+              Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
+        }
         target.push_back(item);
       }
     }
@@ -275,15 +519,32 @@ ResolveContainedPath(std::string_view canonical_root_utf8, std::string_view norm
     if (val.is_null()) {
       target.erase(key);
     } else if (target.contains(key)) {
-      VoidResult r = ApplyMergePatch(target[key], val, depth + 1, max_depth);
+      VoidResult r = ApplyMergePatch(target[key], val, depth + 1, max_depth, budget);
       if (!r)
         return r;
     } else if (val.is_object()) {
+      const std::size_t key_cost = key.size() + kJsonNodeByteOverhead;
+      if (budget.remaining_nodes == 0u || key_cost > budget.remaining_bytes) {
+        return std::unexpected(
+            Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
+      }
+      --budget.remaining_nodes;
+      budget.remaining_bytes -= key_cost;
       target[key] = IsArrayPatchObject(val) ? nlohmann::json::array() : nlohmann::json::object();
-      VoidResult r = ApplyMergePatch(target[key], val, depth + 1, max_depth);
+      VoidResult r = ApplyMergePatch(target[key], val, depth + 1, max_depth, budget);
       if (!r)
         return r;
     } else {
+      const std::size_t key_cost = key.size() + kJsonNodeByteOverhead;
+      if (key_cost > budget.remaining_bytes) {
+        return std::unexpected(
+            Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
+      }
+      budget.remaining_bytes -= key_cost;
+      if (!ChargeJsonNodes(val, budget)) {
+        return std::unexpected(
+            Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
+      }
       target[key] = val;
     }
   }
@@ -318,21 +579,17 @@ struct StagedPackMount {
                 "Failed to canonicalize pack directory: '" + std::string(dir_or_zip_sv) + "'"});
     }
 
-    auto manifest_path = ResolveContainedPath(Utf8(canonical_root), "pack.json");
-    if (!manifest_path) {
-      return std::unexpected(std::move(manifest_path.error()));
+    auto maybe_bytes = ReadContainedDirectoryFile(Utf8(canonical_root), "pack.json");
+    if (!maybe_bytes) {
+      return std::unexpected(std::move(maybe_bytes.error()));
     }
-    if (!std::filesystem::is_regular_file(*manifest_path, ec)) {
+    if (!maybe_bytes->has_value()) {
       return std::unexpected(
           Error{ErrorCategory::FileNotFound,
                 "Pack directory is missing pack.json: '" + std::string(dir_or_zip_sv) + "'"});
     }
-
-    auto bytes = ReadFileBytes(*manifest_path);
-    if (!bytes) {
-      return std::unexpected(std::move(bytes.error()));
-    }
-    const std::string_view json_text(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+    const std::vector<u8> &bytes = **maybe_bytes;
+    const std::string_view json_text(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     auto manifest = ParsePackManifest(json_text);
     if (!manifest) {
       return std::unexpected(std::move(manifest.error()));
@@ -739,34 +996,78 @@ Result<std::vector<u8>> Assets::ReadBytes(std::string_view virtual_path,
       return data;
     }
 
-    auto resolved = ResolveContainedPath(c.canonical_root, c.rel_path);
-    if (!resolved)
-      return std::unexpected(std::move(resolved.error()));
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(*resolved, ec))
+    auto maybe_data = ReadContainedDirectoryFile(c.canonical_root, c.rel_path);
+    if (!maybe_data)
+      return std::unexpected(std::move(maybe_data.error()));
+    if (!maybe_data->has_value())
       continue;
-    auto data = ReadFileBytes(*resolved);
-    if (!data)
-      return std::unexpected(std::move(data.error()));
     if (out_attr != nullptr) {
       out_attr->pack_id = c.pack_id;
       out_attr->virtual_path = *norm;
     }
-    return data;
+    return std::move(**maybe_data);
   }
 
   return std::unexpected(Error{ErrorCategory::FileNotFound, "Asset not found: '" + *norm + "'"});
 }
 
 AssetReader::AssetReader() = default;
-AssetReader::AssetReader(AssetReader &&) noexcept = default;
-AssetReader &AssetReader::operator=(AssetReader &&) noexcept = default;
-AssetReader::~AssetReader() = default;
+
+AssetReader::AssetReader(AssetReader &&other) noexcept
+    : size_(std::exchange(other.size_, 0)), native_fd_(std::exchange(other.native_fd_, -1)),
+      file_(std::move(other.file_)), zip_(std::move(other.zip_)),
+      view_(std::exchange(other.view_, std::span<const u8>{})), owned_(std::move(other.owned_)) {}
+
+AssetReader &AssetReader::operator=(AssetReader &&other) noexcept {
+  if (this != &other) {
+#if !defined(_WIN32)
+    if (native_fd_ >= 0) {
+      ClosePosixFd(static_cast<int>(native_fd_));
+    }
+#endif
+    size_ = std::exchange(other.size_, 0);
+    native_fd_ = std::exchange(other.native_fd_, -1);
+    file_ = std::move(other.file_);
+    zip_ = std::move(other.zip_);
+    view_ = std::exchange(other.view_, std::span<const u8>{});
+    owned_ = std::move(other.owned_);
+  }
+  return *this;
+}
+
+AssetReader::~AssetReader() {
+#if !defined(_WIN32)
+  if (native_fd_ >= 0) {
+    ClosePosixFd(static_cast<int>(native_fd_));
+    native_fd_ = -1;
+  }
+#endif
+}
 
 Result<std::size_t> AssetReader::ReadAt(u64 offset, std::span<u8> dst) {
   if (offset >= size_ || dst.empty())
     return std::size_t{0};
   const auto count = static_cast<std::size_t>(std::min<u64>(dst.size(), size_ - offset));
+#if !defined(_WIN32)
+  if (native_fd_ >= 0) {
+    std::size_t done = 0u;
+    while (done < count) {
+      const ssize_t n = ::pread(static_cast<int>(native_fd_), dst.data() + done, count - done,
+                                static_cast<off_t>(offset + done));
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return std::unexpected(Error{ErrorCategory::IoFailure, "Failed reading asset file"});
+      }
+      if (n == 0) {
+        return std::unexpected(Error{ErrorCategory::IoFailure, "Short read from asset file"});
+      }
+      done += static_cast<std::size_t>(n);
+    }
+    return count;
+  }
+#endif
   if (file_) {
     file_->clear();
     file_->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
@@ -813,6 +1114,16 @@ Result<AssetReader> Assets::OpenReader(std::string_view virtual_path) const {
       return reader;
     }
 
+#if !defined(_WIN32)
+    auto opened = OpenContainedRegularFilePosix(m.canonical_root, *rel);
+    if (!opened)
+      return std::unexpected(std::move(opened.error()));
+    if (opened->fd < 0)
+      continue;
+    reader.native_fd_ = static_cast<std::intptr_t>(opened->fd);
+    reader.size_ = opened->size;
+    return reader;
+#else
     auto resolved = ResolveContainedPath(m.canonical_root, *rel);
     if (!resolved)
       return std::unexpected(std::move(resolved.error()));
@@ -826,6 +1137,7 @@ Result<AssetReader> Assets::OpenReader(std::string_view virtual_path) const {
           Error{ErrorCategory::IoFailure, "Failed to open asset: '" + *norm + "'"});
     reader.size_ = static_cast<u64>(size);
     return reader;
+#endif
   }
 
   return std::unexpected(Error{ErrorCategory::FileNotFound, "Asset not found: '" + *norm + "'"});
@@ -927,7 +1239,8 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
                                                      u32 max_depth) const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   max_depth = std::min(max_depth, 128u);
-  size_t remaining_documents = 4096, remaining_nodes = 1'000'000;
+  size_t remaining_documents = 4096;
+  JsonBudget budget{};
   using StringSet =
       std::unordered_set<std::string, base::TransparentStringHash, base::TransparentStringEqual>;
   StringSet active_mixins;
@@ -971,7 +1284,7 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
         if (!depth_ok) {
           return std::unexpected(std::move(depth_ok.error()));
         }
-        if (!ChargeJsonNodes(cached->second, remaining_nodes)) {
+        if (!ChargeJsonNodes(cached->second, budget)) {
           return std::unexpected(
               Error{ErrorCategory::InvalidArgument, "Mixin expansion budget exceeded"});
         }
@@ -1002,9 +1315,9 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
 
     auto expand_mixins = [&](auto &&expand_self, nlohmann::json &node,
                              u32 cur_depth) -> VoidResult {
-      if (!remaining_nodes)
+      if (!budget.remaining_nodes)
         return std::unexpected(Error{ErrorCategory::InvalidArgument, "JSON node budget exceeded"});
-      --remaining_nodes;
+      --budget.remaining_nodes;
       if (cur_depth > max_depth) {
         return std::unexpected(
             Error{ErrorCategory::InvalidArgument,
@@ -1021,7 +1334,8 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
             if (!mx_res) {
               return std::unexpected(std::move(mx_res.error()));
             }
-            VoidResult merged = ApplyMergePatch(base, mx_res->value, cur_depth + 1, max_depth);
+            VoidResult merged =
+                ApplyMergePatch(base, mx_res->value, cur_depth + 1, max_depth, budget);
             if (!merged) {
               return merged;
             }
@@ -1036,7 +1350,7 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
               return r;
           }
 
-          VoidResult merged = ApplyMergePatch(base, own, cur_depth + 1, max_depth);
+          VoidResult merged = ApplyMergePatch(base, own, cur_depth + 1, max_depth, budget);
           if (!merged) {
             return merged;
           }
@@ -1082,30 +1396,29 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
         }
         raw_bytes = std::move(*data);
       } else {
-        auto resolved = ResolveContainedPath(m.canonical_root, *rel);
-        if (!resolved) {
-          return std::unexpected(std::move(resolved.error()));
+        auto maybe_data = ReadContainedDirectoryFile(m.canonical_root, *rel);
+        if (!maybe_data) {
+          return std::unexpected(std::move(maybe_data.error()));
         }
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(*resolved, ec)) {
+        if (!maybe_data->has_value()) {
           continue;
         }
-        auto data = ReadFileBytes(*resolved);
-        if (!data) {
-          return std::unexpected(std::move(data.error()));
-        }
-        raw_bytes = std::move(*data);
+        raw_bytes = std::move(**maybe_data);
       }
 
       const std::string_view text(reinterpret_cast<const char *>(raw_bytes.data()),
                                   raw_bytes.size());
       const std::size_t remaining_depth = static_cast<std::size_t>(max_depth - depth) + 1u;
-      nlohmann::json doc = mosaic::detail::ParseBoundedJson(text, remaining_depth, remaining_nodes,
-                                                            &remaining_nodes);
+      nlohmann::json doc = mosaic::detail::ParseBoundedJson(
+          text, remaining_depth, budget.remaining_nodes, &budget.remaining_nodes);
       if (doc.is_discarded()) {
         return std::unexpected(
             Error{ErrorCategory::ParseFailure,
                   "Invalid JSON in pack '" + m.pack_id + "' at '" + *norm + "'"});
+      }
+      if (!ChargeJsonBytes(doc, budget.remaining_bytes)) {
+        return std::unexpected(
+            Error{ErrorCategory::InvalidArgument, "JSON patch expansion budget exceeded"});
       }
 
       VoidResult depth_ok = CheckJsonDepth(doc, depth, max_depth);
@@ -1129,15 +1442,15 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
           auto mx_res = self(self, mp, depth + 1);
           if (!mx_res)
             return std::unexpected(std::move(mx_res.error()));
-          MOSAIC_TRY(ApplyMergePatch(mixin_base, mx_res->value, depth + 1, max_depth));
+          MOSAIC_TRY(ApplyMergePatch(mixin_base, mx_res->value, depth + 1, max_depth, budget));
         }
         doc.erase("$mixins");
         for (auto &[key, val] : doc.items()) {
           (void)key;
           MOSAIC_TRY(expand_mixins(expand_mixins, val, depth + 1));
         }
-        MOSAIC_TRY(ApplyMergePatch(result.value, mixin_base, depth, max_depth));
-        MOSAIC_TRY(ApplyMergePatch(result.value, doc, depth, max_depth));
+        MOSAIC_TRY(ApplyMergePatch(result.value, mixin_base, depth, max_depth, budget));
+        MOSAIC_TRY(ApplyMergePatch(result.value, doc, depth, max_depth, budget));
       } else {
         if (doc.is_object()) {
           for (auto &[key, val] : doc.items()) {
@@ -1148,7 +1461,7 @@ Result<PatchedJsonResult> Assets::ResolvePatchedJson(std::string_view virtual_pa
           for (auto &el : doc)
             MOSAIC_TRY(expand_mixins(expand_mixins, el, depth + 1));
         }
-        VoidResult patched = ApplyMergePatch(result.value, doc, depth, max_depth);
+        VoidResult patched = ApplyMergePatch(result.value, doc, depth, max_depth, budget);
         if (!patched) {
           return std::unexpected(std::move(patched.error()));
         }

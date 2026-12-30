@@ -905,14 +905,15 @@ Result<DecodedTexture> DecodeTextureFromMemory(std::span<const u8> encoded_bytes
 
 std::vector<MipLevel> GenerateMipChainRgba8(const DecodedImage &base, bool srgb) {
   std::vector<MipLevel> chain;
-  if (base.width == 0u || base.height == 0u || base.channels != 4u) {
+  if (!ValidateTextureDimensions(base.width, base.height) || base.channels != 4u) {
     return chain;
   }
 
-  const size_t base_bytes = static_cast<size_t>(base.width) * static_cast<size_t>(base.height) * 4u;
-  if (base.pixels.size() < base_bytes) {
+  const u64 base_bytes_u64 = static_cast<u64>(base.width) * static_cast<u64>(base.height) * 4ull;
+  if (base_bytes_u64 > static_cast<u64>(base.pixels.size())) {
     return chain;
   }
+  const size_t base_bytes = static_cast<size_t>(base_bytes_u64);
 
   MipLevel mip0;
   mip0.width = base.width;

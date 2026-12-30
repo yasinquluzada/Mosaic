@@ -552,4 +552,70 @@ TEST_SUITE("AsyncAssetLoader") {
     loader.Shutdown();
   }
 
+  TEST_CASE("WatchDirectory rejects non-finite and negative debounce values") {
+    mosaic::assets::AsyncAssetLoader loader;
+    const auto tmp = std::filesystem::temp_directory_path() / "mosaic_async_debounce_test";
+    std::filesystem::create_directories(tmp);
+
+    const f32 nan_val = std::numeric_limits<f32>::quiet_NaN();
+    const f32 inf_val = std::numeric_limits<f32>::infinity();
+    const auto r_nan = loader.WatchDirectory(tmp.string(), nan_val);
+    CHECK_FALSE(r_nan.has_value());
+    CHECK(r_nan.error().category == mosaic::ErrorCategory::InvalidArgument);
+
+    const auto r_inf = loader.WatchDirectory(tmp.string(), inf_val);
+    CHECK_FALSE(r_inf.has_value());
+    CHECK(r_inf.error().category == mosaic::ErrorCategory::InvalidArgument);
+
+    const auto r_neg = loader.WatchDirectory(tmp.string(), -0.1f);
+    CHECK_FALSE(r_neg.has_value());
+    CHECK(r_neg.error().category == mosaic::ErrorCategory::InvalidArgument);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+  }
+
+  TEST_CASE("Concurrent RequestBytes, WatchDirectory, and Shutdown stay race-free") {
+    const auto tmp = std::filesystem::temp_directory_path() / "mosaic_async_shutdown_race";
+    std::filesystem::create_directories(tmp);
+
+    for (u32 iter = 0u; iter < 8u; ++iter) {
+      mosaic::assets::AsyncAssetLoader loader;
+      loader.Initialize(4u);
+
+      std::atomic<bool> start{false};
+      std::thread requester([&]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (u32 i = 0u; i < 64u; ++i) {
+          (void)loader.RequestBytes(
+              "item_" + std::to_string(i),
+              [](std::string_view) -> mosaic::Result<std::vector<u8>> {
+                return std::vector<u8>{42u};
+              },
+              [](std::string_view, auto) {});
+        }
+      });
+      std::thread watcher([&]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (u32 i = 0u; i < 4u; ++i) {
+          (void)loader.WatchDirectory(tmp.string(), 0.05f);
+        }
+      });
+
+      start.store(true, std::memory_order_release);
+      loader.Shutdown();
+      requester.join();
+      watcher.join();
+
+      /* WatchDirectory after Shutdown must fail cleanly while stopping. */
+      const auto post = loader.WatchDirectory(tmp.string(), 0.05f);
+      CHECK_FALSE(post.has_value());
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+  }
+
 } /* TEST_SUITE("AsyncAssetLoader") */

@@ -1,10 +1,13 @@
 #include <doctest.h>
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <span>
 #include <vector>
 
 #include <mosaic/assets/mesh_loader.hpp>
+#include <mosaic/assets/procedural_mesh.hpp>
 #include <mosaic/assets/texture_loader.hpp>
 #include <mosaic/base/defines.hpp>
 
@@ -521,6 +524,51 @@ TEST_SUITE("LoadersAndCook") {
         std::span<const u8>(kInvalidBytes.data(), kInvalidBytes.size()), "glb");
     CHECK_FALSE(bad_res.has_value());
     CHECK_FALSE(bad_res.error().message.empty());
+  }
+
+  TEST_CASE("GenerateMipChainRgba8 rejects overflow and excessive dimensions") {
+    mosaic::assets::DecodedImage img{};
+    img.channels = 4u;
+    img.pixels.assign(64u, 255u);
+
+    img.width = 0x10000u;
+    img.height = 0x10000u;
+    CHECK(mosaic::assets::GenerateMipChainRgba8(img, false).empty());
+
+    img.width = U32_MAX;
+    img.height = 2u;
+    CHECK(mosaic::assets::GenerateMipChainRgba8(img, true).empty());
+
+    img.width = mosaic::assets::kMaxImageDimension + 1u;
+    img.height = 1u;
+    CHECK(mosaic::assets::GenerateMipChainRgba8(img, false).empty());
+  }
+
+  TEST_CASE("Procedural mesh builders clamp U32_MAX subdivisions and reject non-finite sizes") {
+    const f32 nan_val = std::numeric_limits<f32>::quiet_NaN();
+    const f32 inf_val = std::numeric_limits<f32>::infinity();
+
+    const auto box = mosaic::assets::MakeBoxMesh(nan_val, inf_val, -inf_val);
+    REQUIRE_FALSE(box.vertices.empty());
+    for (const auto &v : box.vertices) {
+      CHECK(std::isfinite(v.px));
+      CHECK(std::isfinite(v.py));
+      CHECK(std::isfinite(v.pz));
+    }
+
+    const auto plane = mosaic::assets::MakePlaneMesh(nan_val, inf_val, 0u, 0u);
+    REQUIRE_FALSE(plane.vertices.empty());
+    CHECK(std::isfinite(plane.vertices.front().px));
+
+    const auto sphere = mosaic::assets::MakeSphereMesh(inf_val, 0u, 0u);
+    REQUIRE_FALSE(sphere.vertices.empty());
+    CHECK(std::isfinite(sphere.vertices.front().px));
+
+    const auto cyl = mosaic::assets::MakeCylinderMesh(nan_val, inf_val, U32_MAX);
+    REQUIRE_FALSE(cyl.vertices.empty());
+    CHECK(cyl.vertices.size() <= 4097u * 4u + 2u);
+    CHECK(std::isfinite(cyl.vertices.front().px));
+    CHECK(std::isfinite(cyl.vertices.front().py));
   }
 
 } /* TEST_SUITE("LoadersAndCook") */

@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -200,25 +201,67 @@ constexpr u64 kUncachedDataOffset = std::numeric_limits<u64>::max();
 
 constexpr std::intptr_t kInvalidNativeHandle = -1;
 
-[[nodiscard]] std::intptr_t OpenReadOnlyHandle(const std::filesystem::path &path) noexcept {
+struct OpenedHandle {
+  std::intptr_t handle = kInvalidNativeHandle;
+  bool not_found = false;
+};
+
+[[nodiscard]] OpenedHandle OpenReadOnlyHandle(const std::filesystem::path &path) noexcept {
 #if defined(_WIN32)
   const HANDLE handle =
       ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
-    return kInvalidNativeHandle;
+    const DWORD err = ::GetLastError();
+    const bool missing = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND);
+    return OpenedHandle{kInvalidNativeHandle, missing};
   }
-  return reinterpret_cast<std::intptr_t>(handle);
+  return OpenedHandle{reinterpret_cast<std::intptr_t>(handle), false};
 #else
   int fd = -1;
   do {
-    fd = ::open(path.c_str(), O_RDONLY
+    fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK
 #ifdef O_CLOEXEC
                                   | O_CLOEXEC
 #endif
     );
   } while (fd < 0 && errno == EINTR);
-  return fd >= 0 ? static_cast<std::intptr_t>(fd) : kInvalidNativeHandle;
+  if (fd < 0) {
+    const bool missing = (errno == ENOENT || errno == ENOTDIR);
+    return OpenedHandle{kInvalidNativeHandle, missing};
+  }
+  return OpenedHandle{static_cast<std::intptr_t>(fd), false};
+#endif
+}
+
+[[nodiscard]] Result<u64> QueryRegularFileSize(std::intptr_t handle, std::string_view path_sv) {
+#if defined(_WIN32)
+  const HANDLE h = reinterpret_cast<HANDLE>(handle);
+  if (::GetFileType(h) != FILE_TYPE_DISK) {
+    return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                 "ZIP path is not a regular file: '" + std::string(path_sv) + "'"});
+  }
+  LARGE_INTEGER li{};
+  if (!::GetFileSizeEx(h, &li) || li.QuadPart < 0) {
+    return std::unexpected(Error{ErrorCategory::IoFailure,
+                                 "Failed to query ZIP file size: '" + std::string(path_sv) + "'"});
+  }
+  return static_cast<u64>(li.QuadPart);
+#else
+  struct stat st {};
+  if (::fstat(static_cast<int>(handle), &st) != 0) {
+    return std::unexpected(Error{ErrorCategory::IoFailure, "Failed to query ZIP file status: '" +
+                                                               std::string(path_sv) + "'"});
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return std::unexpected(Error{ErrorCategory::InvalidArgument,
+                                 "ZIP path is not a regular file: '" + std::string(path_sv) + "'"});
+  }
+  if (st.st_size < 0) {
+    return std::unexpected(Error{ErrorCategory::IoFailure,
+                                 "Invalid negative ZIP file size: '" + std::string(path_sv) + "'"});
+  }
+  return static_cast<u64>(st.st_size);
 #endif
 }
 
@@ -233,46 +276,6 @@ void CloseReadOnlyHandle(std::intptr_t handle) noexcept {
   do {
     rc = ::close(static_cast<int>(handle));
   } while (rc < 0 && errno == EINTR);
-#endif
-}
-
-struct MappedView {
-  const u8 *data = nullptr;
-  std::size_t size = 0u;
-  std::intptr_t mapping_handle = kInvalidNativeHandle;
-};
-
-[[nodiscard]] MappedView TryMapReadOnlyFile(std::intptr_t handle, u64 file_size) noexcept {
-  MappedView view{};
-  if (handle == kInvalidNativeHandle || file_size == 0ull ||
-      file_size > static_cast<u64>(std::numeric_limits<std::size_t>::max())) {
-    return view;
-  }
-#if defined(_WIN32)
-  const HANDLE mapping =
-      ::CreateFileMappingW(reinterpret_cast<HANDLE>(handle), nullptr, PAGE_READONLY, 0, 0, nullptr);
-  if (mapping == nullptr) {
-    return view;
-  }
-  const void *ptr = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-  if (ptr == nullptr) {
-    ::CloseHandle(mapping);
-    return view;
-  }
-  view.data = static_cast<const u8 *>(ptr);
-  view.size = static_cast<std::size_t>(file_size);
-  view.mapping_handle = reinterpret_cast<std::intptr_t>(mapping);
-  return view;
-#else
-  void *ptr = ::mmap(nullptr, static_cast<std::size_t>(file_size), PROT_READ, MAP_PRIVATE,
-                     static_cast<int>(handle), 0);
-  if (ptr == MAP_FAILED) {
-    return view;
-  }
-  view.data = static_cast<const u8 *>(ptr);
-  view.size = static_cast<std::size_t>(file_size);
-  view.mapping_handle = reinterpret_cast<std::intptr_t>(ptr);
-  return view;
 #endif
 }
 
@@ -841,8 +844,8 @@ VoidResult ZipStreamWriter::Finish() {
 }
 
 ZipPack::ZipPack(ZipPack &&other) noexcept
-    : path_(std::move(other.path_)), file_size_(other.file_size_), limits_(other.limits_),
-      entries_(std::move(other.entries_)), index_(std::move(other.index_)),
+    : path_(std::move(other.path_)), file_size_(other.file_size_), cd_offset_(other.cd_offset_),
+      limits_(other.limits_), entries_(std::move(other.entries_)), index_(std::move(other.index_)),
       cached_data_offsets_(std::move(other.cached_data_offsets_)),
       native_handle_(std::exchange(other.native_handle_, kInvalidNativeHandle)),
       mapped_data_(std::exchange(other.mapped_data_, nullptr)),
@@ -856,6 +859,7 @@ ZipPack &ZipPack::operator=(ZipPack &&other) noexcept {
     Close();
     path_ = std::move(other.path_);
     file_size_ = other.file_size_;
+    cd_offset_ = other.cd_offset_;
     limits_ = other.limits_;
     entries_ = std::move(other.entries_);
     index_ = std::move(other.index_);
@@ -903,8 +907,9 @@ Result<u64> ZipPack::ResolveDataOffset(std::size_t entry_idx, const EntryRecord 
     }
   }
 
-  if (static_cast<u64>(rec.local_header_offset) > file_size_ ||
-      file_size_ - static_cast<u64>(rec.local_header_offset) < 30ull) {
+  const u64 lfh_offset = static_cast<u64>(rec.local_header_offset);
+  if (lfh_offset > cd_offset_ || cd_offset_ - lfh_offset < 30ull || lfh_offset > file_size_ ||
+      file_size_ - lfh_offset < 30ull) {
     return std::unexpected(Error{ErrorCategory::ParseFailure,
                                  "Corrupt ZIP local header bounds for '" + rec.path + "'"});
   }
@@ -912,8 +917,7 @@ Result<u64> ZipPack::ResolveDataOffset(std::size_t entry_idx, const EntryRecord 
   std::array<u8, 30> lfh{};
   const std::span<const u8> archive = ArchiveSpan();
   const bool use_span = !archive.empty();
-  if (!ReadSourceAt(use_span, archive, native_handle_, path_,
-                    static_cast<u64>(rec.local_header_offset), lfh.data(), lfh.size())) {
+  if (!ReadSourceAt(use_span, archive, native_handle_, path_, lfh_offset, lfh.data(), lfh.size())) {
     return std::unexpected(Error{ErrorCategory::IoFailure,
                                  "Failed to read ZIP local file header for '" + rec.path + "'"});
   }
@@ -923,16 +927,60 @@ Result<u64> ZipPack::ResolveDataOffset(std::size_t entry_idx, const EntryRecord 
                                  "Invalid ZIP local file header signature for '" + rec.path + "'"});
   }
 
+  const u16 lfh_flags = ReadU16(lfh, 6u);
+  const u16 lfh_method = ReadU16(lfh, 8u);
+  const u32 lfh_crc = ReadU32(lfh, 14u);
+  const u32 lfh_comp_size = ReadU32(lfh, 18u);
+  const u32 lfh_uncomp_size = ReadU32(lfh, 22u);
   const u16 lfh_name_len = ReadU16(lfh, 26u);
   const u16 lfh_extra_len = ReadU16(lfh, 28u);
-  const u64 data_offset = static_cast<u64>(rec.local_header_offset) + 30ull +
-                          static_cast<u64>(lfh_name_len) + static_cast<u64>(lfh_extra_len);
 
-  if (data_offset > file_size_ ||
+  if ((lfh_flags & 0x0001u) != 0u) {
+    return std::unexpected(Error{ErrorCategory::UnsupportedFormat,
+                                 "Encrypted ZIP local file header for '" + rec.path + "'"});
+  }
+  if (lfh_method != rec.compression_method) {
+    return std::unexpected(
+        Error{ErrorCategory::ParseFailure,
+              "ZIP local file header compression method mismatch for '" + rec.path + "'"});
+  }
+  if ((lfh_flags & 0x0008u) == 0u) {
+    if (lfh_crc != rec.crc32 || lfh_comp_size != rec.compressed_size ||
+        lfh_uncomp_size != rec.uncompressed_size) {
+      return std::unexpected(
+          Error{ErrorCategory::ParseFailure,
+                "ZIP local file header metadata mismatch for '" + rec.path + "'"});
+    }
+  }
+  if (static_cast<std::size_t>(lfh_name_len) != rec.path.size()) {
+    return std::unexpected(
+        Error{ErrorCategory::ParseFailure,
+              "ZIP local file header name length mismatch for '" + rec.path + "'"});
+  }
+
+  const u64 data_offset =
+      lfh_offset + 30ull + static_cast<u64>(lfh_name_len) + static_cast<u64>(lfh_extra_len);
+  if (data_offset > cd_offset_ ||
+      static_cast<u64>(rec.compressed_size) > cd_offset_ - data_offset ||
+      data_offset > file_size_ ||
       static_cast<u64>(rec.compressed_size) > file_size_ - data_offset) {
     return std::unexpected(
         Error{ErrorCategory::ParseFailure,
-              "Corrupt ZIP entry payload bounds exceed archive size for '" + rec.path + "'"});
+              "Corrupt ZIP entry payload bounds exceed archive central directory for '" + rec.path +
+                  "'"});
+  }
+
+  std::string lfh_name(static_cast<std::size_t>(lfh_name_len), '\0');
+  if (lfh_name_len > 0u &&
+      !ReadSourceAt(use_span, archive, native_handle_, path_, lfh_offset + 30ull,
+                    reinterpret_cast<u8 *>(lfh_name.data()), lfh_name.size())) {
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure,
+              "Failed to read ZIP local file header name for '" + rec.path + "'"});
+  }
+  if (lfh_name != rec.path) {
+    return std::unexpected(Error{ErrorCategory::ParseFailure,
+                                 "ZIP local file header filename mismatch for '" + rec.path + "'"});
   }
 
   if (cached_data_offsets_ != nullptr && entry_idx < entries_.size()) {
@@ -1030,6 +1078,7 @@ struct ZipEocdInfo {
 VoidResult ZipPack::ParseCentralDirectory(std::span<const u8> cd_buf, u64 cd_offset,
                                           u16 total_entries, u64 file_size,
                                           const ZipLimits &limits) {
+  cd_offset_ = cd_offset;
   entries_.reserve(total_entries);
   index_.reserve(total_entries);
   u64 total_uncompressed_bytes = 0;
@@ -1129,33 +1178,21 @@ VoidResult ZipPack::ParseCentralDirectory(std::span<const u8> cd_buf, u64 cd_off
 
 Result<ZipPack> ZipPack::Open(std::string_view path_sv, ZipLimits limits) {
   const auto path = PathFromUtf8<std::filesystem::path>(path_sv);
-  std::error_code ec;
-  const auto status = std::filesystem::status(path, ec);
-  if (ec || !std::filesystem::exists(status)) {
-    return std::unexpected(Error{ErrorCategory::FileNotFound,
-                                 "ZIP archive not found: '" + std::string(path_sv) + "'"});
+  const std::string path_str(path_sv);
+  const OpenedHandle opened = OpenReadOnlyHandle(path);
+  NativeHandleGuard handle_guard{opened.handle};
+  if (handle_guard.handle == kInvalidNativeHandle) {
+    if (opened.not_found) {
+      return std::unexpected(
+          Error{ErrorCategory::FileNotFound, "ZIP archive not found: '" + path_str + "'"});
+    }
+    return std::unexpected(
+        Error{ErrorCategory::IoFailure, "Failed to open ZIP archive: '" + path_str + "'"});
   }
-  if (!std::filesystem::is_regular_file(status)) {
-    return std::unexpected(Error{ErrorCategory::InvalidArgument,
-                                 "ZIP path is not a regular file: '" + std::string(path_sv) + "'"});
-  }
-  const u64 file_size = static_cast<u64>(std::filesystem::file_size(path, ec));
-  if (ec) {
-    return std::unexpected(Error{ErrorCategory::IoFailure,
-                                 "Failed to query ZIP file size: '" + std::string(path_sv) + "'"});
-  }
+  MOSAIC_TRY_ASSIGN(const u64 file_size, QueryRegularFileSize(handle_guard.handle, path_sv));
   if (file_size < 22ull) {
     return std::unexpected(
         Error{ErrorCategory::ParseFailure, "ZIP archive is truncated (smaller than 22-byte EOCD)"});
-  }
-  const std::string path_str(path_sv);
-  NativeHandleGuard handle_guard{OpenReadOnlyHandle(path)};
-  if (handle_guard.handle == kInvalidNativeHandle) {
-    std::ifstream probe(path, std::ios::binary);
-    if (!probe.is_open()) {
-      return std::unexpected(
-          Error{ErrorCategory::IoFailure, "Failed to open ZIP archive: '" + path_str + "'"});
-    }
   }
   const u64 tail_size = std::min<u64>(file_size, 22ull + 65535ull);
   const u64 tail_offset = file_size - tail_size;
@@ -1184,10 +1221,6 @@ Result<ZipPack> ZipPack::Open(std::string_view path_sv, ZipLimits limits) {
     for (std::size_t i = 0u; i < pack.entries_.size(); ++i)
       pack.cached_data_offsets_[i].store(kUncachedDataOffset, std::memory_order_relaxed);
   }
-  const MappedView mapped = TryMapReadOnlyFile(pack.native_handle_, pack.file_size_);
-  pack.mapped_data_ = mapped.data;
-  pack.mapped_size_ = mapped.size;
-  pack.mapping_handle_ = mapped.mapping_handle;
   return pack;
 }
 
